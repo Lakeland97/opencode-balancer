@@ -95,6 +95,7 @@ const account = object(
 		limitedReason: str,
 		/** When the endpoint said its quota returns, in ms; 0 when it did not say. */
 		limitedUntil: num,
+		pending: bool,
 		providerID: str,
 	},
 	["providerID", "alias", "active", "disabled", "limited", "failures"],

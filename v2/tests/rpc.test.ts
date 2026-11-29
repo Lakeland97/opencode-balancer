@@ -896,3 +896,96 @@ describe("the published contract", () => {
 		}
 	});
 });
+
+describe("use has authority over the rows it names", () => {
+	// A row holds only the providers that offer its model, but a pick is made
+	// per credential. The provider that answers for the row the user clicked on
+	// must not be the only one the pick reaches, and a row that does not hold it
+	// at all must gain it — the alternative is a pick the router cannot spend,
+	// which is what "I clicked use and it did nothing" was.
+	const both = [
+		model(
+			"p1",
+			"deepseek-v4.1-flash",
+			1_000_000,
+			PACKAGE,
+			"DeepSeek V4.1 Flash",
+		),
+		model("p2", "deepseek-v4.1-flash-1017", 200_000, PACKAGE, "DeepSeek 1017"),
+	];
+
+	test("the row gains the picked provider when it was missing", async () => {
+		const db = freshDb();
+		// p2 sells nothing of the deepseek family, so the row has no route to it
+		// until the pick gives it one.
+		const rpc = await handlers(db, [
+			model(
+				"p1",
+				"deepseek-v4.1-flash",
+				1_000_000,
+				PACKAGE,
+				"DeepSeek V4.1 Flash",
+			),
+			model("p3", "glm-5.3", 200_000, PACKAGE, "GLM 5.3"),
+			model("p2", "p2-extra-1", 200_000, PACKAGE, "P2 Extra"),
+		]);
+		const before = (await rpc.chains({})) as { rows: ChainRow[] };
+		const row = before.rows.find(
+			(entry) => entry.key === "deepseek-v4.1-flash",
+		);
+		expect(row?.targets.map((target) => target.providerID)).toEqual(["p1"]);
+
+		await rpc.use({ alias: "a", providerID: "p2" });
+
+		const after = (await rpc.chains({})) as { rows: ChainRow[] };
+		const updated = after.rows.find(
+			(entry) => entry.key === "deepseek-v4.1-flash",
+		);
+		// The picked provider is a target now, and the row says the pick heads it
+		// before any request has been sent.
+		expect(updated?.targets.map((target) => target.providerID)).toEqual([
+			"p1",
+			"p2",
+		]);
+		expect(
+			updated?.targets.find((target) => target.providerID === "p2")?.state,
+		).toBe("pending");
+		expect(
+			updated?.targets.find((target) => target.providerID === "p1")?.state,
+		).not.toBe("pending");
+	});
+
+	test("a picked credential that was switched off is switched back on", async () => {
+		const db = freshDb();
+		const rpc = await handlers(db, both);
+		await rpc.setEnabled({ alias: "a", enabled: false, providerID: "p2" });
+		const off = (await rpc.list({})) as {
+			accounts: Array<{
+				enabled?: boolean;
+				disabled: boolean;
+				providerID: string;
+			}>;
+		};
+		expect(
+			off.accounts.find((account) => account.providerID === "p2")?.disabled,
+		).toBe(true);
+
+		await rpc.use({ alias: "a", providerID: "p2" });
+
+		const on = (await rpc.list({})) as {
+			accounts: Array<{
+				disabled: boolean;
+				pending: boolean;
+				providerID: string;
+			}>;
+		};
+		const picked = on.accounts.find((account) => account.providerID === "p2");
+		expect(picked?.disabled).toBe(false);
+		expect(picked?.pending).toBe(true);
+	});
+});
+
+type ChainRow = {
+	key: string;
+	targets: Array<{ providerID: string; state: string }>;
+};

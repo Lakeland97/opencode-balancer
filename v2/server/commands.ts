@@ -53,6 +53,7 @@ import {
 	writeSetEnabled,
 	writeSetFreeOnly,
 	writeUse,
+	writeUseWithAuthority,
 } from "./writes";
 
 function parseArgs(input: string) {
@@ -479,7 +480,13 @@ export async function runCommand({
 	if (action === "use") {
 		const [providerID, alias] = args;
 		if (!providerID || !alias) return "Usage: /balancer use <provider> <alias>";
-		return writeUse(db, { alias, providerID }).message;
+		// A context that cannot list models still owes the pick: the authority
+		// step only works out which rows the provider can join, and the
+		// credential is served by `writeUse` either way.
+		const use = writeUse(db, { alias, providerID });
+		if (!use.ok || ctx?.model?.list === undefined) return use.message;
+		return (await writeUseWithAuthority(ctx, db, { alias, providerID }))
+			.message;
 	}
 
 	if (action === "active") {

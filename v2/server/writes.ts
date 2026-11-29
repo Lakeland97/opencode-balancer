@@ -11,6 +11,7 @@ import {
 } from "../core/accounts";
 import {
 	addTarget,
+	adoptTarget,
 	createChain,
 	removeTarget,
 	resetRow,
@@ -18,7 +19,7 @@ import {
 	shiftTarget,
 	shiftTargetTo,
 } from "./chain-actions";
-import { invalidateCatalog } from "./connectors";
+import { invalidateCatalog, loadCatalog } from "./connectors";
 import { forgetRoutingMemory } from "./hooks";
 import { recordLog } from "./log";
 import type { WriteResult } from "./settings";
@@ -83,6 +84,9 @@ export function writeUse(db: Database, input: Pair): WriteResult {
 	// It is also the retry a park was waiting for, so a parked credential becomes
 	// eligible again and the next call actually goes there.
 	clearAccountPark(db, account.providerID, account.alias);
+	// Picking a switched-off credential is a statement that it should send: a
+	// pick that leaves it disabled is a pick that quietly cannot happen.
+	if (account.disabled) setAccountEnabled(db, providerID, account.alias, true);
 	// The pick takes effect now, not after this session's next answer: the trail
 	// and the pin are dropped so the next request derives its route from the
 	// order the pick just changed. The window restarts by construction — the new
@@ -94,6 +98,71 @@ export function writeUse(db: Database, input: Pair): WriteResult {
 		message: `Serving with ${providerID}/${account.alias}.`,
 		ok: true,
 	};
+}
+
+/**
+ * A pick, with authority over the row it names.
+ *
+ * A credential is picked per provider, and the provider may offer several
+ * models. Every row that holds it heads there, and a row that does not hold it
+ * gains it: the alternative is a pick the router cannot spend, which is exactly
+ * what "I clicked use and nothing happened" was. Adoption records the provider
+ * as a target of the row so the row's panel shows it too, and a provider that
+ * speaks another wire format — or offers nothing like this model — is refused in
+ * words rather than stored and failed later.
+ *
+ * The pick itself is still one-shot and per provider; this only makes sure the
+ * provider can answer for the rows that ask.
+ */
+export async function writeUseWithAuthority(
+	ctx: Context,
+	db: Database,
+	input: Pair,
+): Promise<WriteResult> {
+	const use = writeUse(db, input);
+	if (!use.ok) return use;
+	const { providerID, alias } = input;
+	// Routing reads the catalogue, and adopting writes a chain, so the list is
+	// read again after each row gains a target.
+	invalidateCatalog();
+	let catalog: Awaited<ReturnType<typeof loadCatalog>>;
+	try {
+		catalog = await loadCatalog(ctx, db);
+	} catch (error) {
+		// A catalogue that will not build is the host's to report; the pick was
+		// already written and must not be lost to it.
+		recordLog(
+			"error",
+			`${providerID}/${alias} picked; rows not read: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		return use;
+	}
+	const isRow = (family: {
+		key: string;
+		targets: readonly { providerID: string }[];
+	}) =>
+		family.key !== providerID &&
+		family.targets.some((target) => target.providerID === providerID);
+	const adopted = catalog.families.filter(isRow).map((family) => family.key);
+	let refusal = "";
+	for (const family of catalog.families) {
+		if (isRow(family)) continue;
+		const result = await adoptTarget(ctx, db, family, providerID);
+		if (result.ok && result.adopted) adopted.push(family.key);
+		else if (!result.ok) refusal ||= result.message;
+	}
+	if (adopted.length === 0) {
+		return {
+			message: refusal
+				? `${use.message} ${refusal}`
+				: `${use.message} ${providerID} offers no model this balancer can send.`,
+			ok: true,
+		};
+	}
+	recordLog("config", `${providerID}/${alias} heads ${adopted.length} rows`);
+	return use;
 }
 
 export function writeMove(

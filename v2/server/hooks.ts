@@ -66,8 +66,12 @@ import {
 	hasAlternativeRoute,
 	rewriteModel,
 } from "./routing";
-import { hasAlternativeAccount, selectHealthyAccount } from "./selection";
-import { takeUsePin, usePinFor } from "./use-pin";
+import {
+	enabledAccounts,
+	hasAlternativeAccount,
+	selectHealthyAccount,
+} from "./selection";
+import { takeUsePin, type UsePin, usePinFor, writeUsePin } from "./use-pin";
 import { mapVariant, rewriteVariant } from "./variants";
 
 /**
@@ -1214,6 +1218,64 @@ function chooseStickyRoute(input: {
 }
 
 /**
+ * Spend the pick, but only on the request it was made for.
+ *
+ * The pick is one-shot and shared: it is one instruction about one model, and
+ * the next primary request for *any* row used to consume it. A title or a second
+ * conversation on another model could therefore swallow a pick before the model
+ * it named was ever asked, and the button then looked like it had done nothing —
+ * the row went on serving where it had been, with no record of why.
+ *
+ * So a request spends it only when it either started on the picked provider or
+ * could not run there. "Could not" is the whole row: the pick names a provider
+ * that is not one of this row's targets, or every credential on it is switched
+ * off, parked, or marked as refusing this exact model. In that case the request
+ * has already moved past the pick in the usual way, and holding it would only
+ * let it surprise a later row.
+ *
+ * The route the request actually took is passed in, not the row's head: a pick
+ * for a row whose window is too small for the conversation was walked past, and
+ * that is a request the pick did cover.
+ */
+function consumePick(
+	db: Database,
+	family: ModelFamily,
+	served?: string,
+): boolean {
+	const pin = usePinFor(db);
+	if (!pin) return true;
+	// The provider is not one of this row's targets at all, or every credential
+	// on it is switched off: the request has already moved past the pick, and
+	// holding it would only let it surprise a later row.
+	const route = family.targets.find(
+		(target) => target.providerID === pin.providerID,
+	);
+	if (
+		route === undefined ||
+		route.available === false ||
+		enabledAccounts(db, pin.providerID).length === 0
+	) {
+		takeUsePin(db);
+		return false;
+	}
+	// It belongs to this row and the credential can serve, so the pick is only
+	// spent by a request that actually started there. This one went elsewhere —
+	// the conversation was too large for it, or a park pushed it down the row —
+	// and the pick stays for the request it was meant for.
+	if (served !== pin.providerID) return true;
+	takeUsePin(db);
+	return true;
+}
+
+/**
+ * Give a pick back after a request that never left: the walk it started failed
+ * before any provider answered, so the instruction has not been carried out.
+ */
+function restorePick(db: Database, pin: UsePin) {
+	writeUsePin(db, pin.providerID, pin.alias, pin.at);
+}
+
+/**
  * The model rows a session has had a conversation on, which is what the
  * compaction watcher measures against.
  *
@@ -1285,6 +1347,67 @@ async function familyFor(
 	return catalog.families.find((family) => family.key === modelID);
 }
 
+/**
+ * The moment a routed request is bound to one target: the row's note, the
+ * credential's last use, and the routing memory.
+ *
+ * Both the ordinary choice and the last chance write through here, because a
+ * request that reached the last chance still served the row — the panel's note
+ * has to name the provider that answered rather than the one that was asked
+ * first. A side call never comes here: it must not report the account as in use
+ * (which clears its park) or replace the target a failure is charged to.
+ */
+function servedOn(
+	db: Database,
+	event: {
+		agent?: unknown;
+		kind?: unknown;
+		model: { id: string; variant?: string };
+		sessionID: string;
+	},
+	family: ModelFamily,
+	route: ChosenRoute,
+) {
+	noteServed(db, family.key, {
+		agent: String(event.agent),
+		alias: route.account.alias,
+		// The level the connector is actually asked for. `route.variants` is
+		// this target's own ladder, so a row asking for `max` on a connector
+		// that tops out at `high` reports `high`, which is what is running.
+		applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
+		modelID: route.modelID,
+		providerID: route.providerID,
+		variant: event.model.variant,
+		// The request is on its way; the answer clears this. It is what lets the
+		// panel say a row is working rather than counting how long ago it last
+		// answered, which for a slow model is the whole of the wait.
+		working: true,
+	});
+	markAccountUsed(db, route.providerID, route.account.alias);
+	track(
+		event.sessionID,
+		{
+			alias: route.account.alias,
+			at: now(),
+			context: route.context,
+			familyKey: family.key,
+			modelID: route.modelID,
+			providerID: route.providerID,
+		},
+		family.key,
+	);
+	// Recorded here as well as in the request hook, which covers the same call:
+	// either hook alone has to leave the watcher with the right row, and writing
+	// the same target twice is not a change.
+	if (!AUXILIARY_KINDS.has(String(event.kind))) {
+		recordTarget(db, event.sessionID, {
+			context: route.context,
+			familyKey: family.key,
+			providerID: route.providerID,
+		});
+	}
+}
+
 export async function registerHooks({
 	ctx,
 	db,
@@ -1312,8 +1435,26 @@ export async function registerHooks({
 		// The pick is for exactly this request. Consuming it after selection lets
 		// the first attempt start on it, while the failover retries that follow a
 		// refusal walk the row's own order from its true head.
-		if (!side) takeUsePin(db);
+		// A pick this row cannot start on is spent here and the request moves on
+		// to the row's best target; one this row holds is only spent by starting
+		// on it.
+		// Which request the pick was for, so a pick that could not be spent is
+		// left for the next one rather than ending up in a request that served
+		// nothing.
+		const pickBefore = side ? undefined : usePinFor(db);
+		// A pick for a provider this row does not hold is not this row's to
+		// spend: the row it belongs to is the one that serves it.
+		const holdsPick =
+			pickBefore === undefined ||
+			family.targets.some(
+				(target) =>
+					target.providerID === pickBefore.providerID &&
+					target.available !== false,
+			);
+		const pickStands =
+			side || (holdsPick && consumePick(db, family, chosen?.route.providerID));
 		if (!chosen) {
+			if (pickStands && pickBefore) restorePick(db, pickBefore);
 			// Nothing in the row is healthy. Leaving the call pointed at the stub
 			// is not a quiet failure: `balancer.invalid` does not resolve, so the
 			// host reports a network error and re-sends four times, which is
@@ -1321,22 +1462,26 @@ export async function registerHooks({
 			// credential — a park and a model mark are this plugin's guesses — so
 			// the provider answers in its own words and the session gets one
 			// real error instead of five it cannot act on.
-			const lastChance = side ? undefined : chooseRouteAtAnyCost(db, family);
+			const lastChance =
+				side || !pickStands ? undefined : chooseRouteAtAnyCost(db, family);
 			if (!lastChance) {
 				// Every credential is switched off by hand: there is nowhere to
 				// send this. Say what is wrong in the conversation itself.
 				if (!side) await announceUnroutable(ctx, db, event.sessionID, family);
 				return;
 			}
-			recordLog(
-				"route",
-				`${family.key}: nothing healthy; sending to ${lastChance.providerID}/${lastChance.account.alias} anyway`,
-			);
+			// The last chance is a route, not a failure to be explained: it is
+			// recorded like any other so the panel names who actually served.
 			bindRoute(event.sessionID, family.key, kind, lastChance);
 			event.baseURL = lastChance.baseURL;
 			const fallbackHeaders = new Headers(event.headers);
 			applyAuthToHeaders(fallbackHeaders, lastChance.account.auth);
 			event.headers = Object.fromEntries(fallbackHeaders);
+			recordLog(
+				"route",
+				`${family.key}: nothing healthy; sending to ${lastChance.providerID}/${lastChance.account.alias} anyway`,
+			);
+			if (!side) servedOn(db, event, family, lastChance);
 			return;
 		}
 		const route = chosen.route;
@@ -1347,49 +1492,7 @@ export async function registerHooks({
 		applyAuthToHeaders(headers, route.account.auth);
 		event.headers = Object.fromEntries(headers);
 
-		// A side call is not the conversation serving: it must not report the
-		// account as in use (which clears its park) or replace the target a
-		// conversation failure will be charged to.
-		if (side) return;
-
-		noteServed(db, family.key, {
-			agent: String(event.agent),
-			alias: route.account.alias,
-			// The level the connector is actually asked for. `route.variants` is
-			// this target's own ladder, so a row asking for `max` on a connector
-			// that tops out at `high` reports `high`, which is what is running.
-			applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
-			modelID: route.modelID,
-			providerID: route.providerID,
-			variant: event.model.variant,
-			// The request is on its way; the answer clears this. It is what lets
-			// the panel say a row is working rather than counting how long ago it
-			// last answered, which for a slow model is the whole of the wait.
-			working: true,
-		});
-		markAccountUsed(db, route.providerID, route.account.alias);
-		track(
-			event.sessionID,
-			{
-				alias: route.account.alias,
-				at: now(),
-				context: route.context,
-				familyKey: family.key,
-				modelID: route.modelID,
-				providerID: route.providerID,
-			},
-			family.key,
-		);
-		// Recorded here as well as in the request hook, which covers the same
-		// call: either hook alone has to leave the watcher with the right row,
-		// and writing the same target twice is not a change.
-		if (!AUXILIARY_KINDS.has(String(event.kind))) {
-			recordTarget(db, event.sessionID, {
-				context: route.context,
-				familyKey: family.key,
-				providerID: route.providerID,
-			});
-		}
+		if (!side) servedOn(db, event, family, route);
 	});
 
 	await ctx.session.hook("http.request", async (event) => {

@@ -8,6 +8,7 @@ import {
 	readLimitedReason,
 	readLimitedUntil,
 	saveAccount,
+	setAccountEnabled,
 	setActiveAccount,
 } from "../core/accounts";
 import { readCompactPromptTokens, setModelLimit } from "../core/context";
@@ -601,6 +602,100 @@ describe("the session's target", () => {
 	test("a session that never routed here has nothing to compact", async () => {
 		const { db } = await routedSetup();
 		expect(balancerTargetsFor(db, "never-routed")).toEqual([]);
+	});
+});
+
+describe("a pick made for one row", () => {
+	/** Two rows, each with one provider; p1 and q1 are healthy. */
+	async function twoRows() {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		const offered = (providerID: string, modelID: string) => ({
+			enabled: true,
+			limit: { context: 1_000_000, output: 4096 },
+			modelID,
+			name: modelID,
+			package: PACKAGE,
+			providerID,
+			settings: { baseURL: `https://${providerID}.invalid/v1` },
+			type: "chat",
+		});
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [
+						offered("p1", "alpha-1"),
+						offered("p2", "alpha-1"),
+						offered("q1", "beta-1"),
+						// p2 also sells a model of its own, which is what an
+						// adopted pick onto beta's row would use.
+						offered("p2", "p2-extra-1"),
+					],
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		saveAccount(db, "p2", "a", apiAuth("sk-2"));
+		saveAccount(db, "q1", "a", apiAuth("sk-3"));
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { db, registry };
+	}
+
+	test("a request on another row does not spend it", async () => {
+		const { db, registry } = await twoRows();
+		const send = async (modelID: string, sessionID: string) => {
+			const event = {
+				agent: "build",
+				headers: {} as Record<string, string>,
+				kind: "chat",
+				model: { id: modelID, providerID: "balancer" },
+				sessionID,
+			};
+			await registry["model.request"](event);
+			return (event as { baseURL?: string }).baseURL;
+		};
+
+		// The pick names alpha's second provider. A conversation on beta goes out
+		// first, which used to consume the pick for a model it was never about.
+		writeUse(db, { alias: "a", providerID: "p2" });
+		const url = await send("beta-1", "row-b");
+		expect(url).toBe("https://q1.invalid/v1");
+		expect(usePinFor(db)?.providerID).toBe("p2");
+
+		// Alpha is still picked, so it starts on p2 rather than its head.
+		expect(await send("alpha-1", "row-a")).toBe("https://p2.invalid/v1");
+		// And that request is the one the pick was for.
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("a pick for a provider this row cannot start on is spent", async () => {
+		const { db, registry } = await twoRows();
+		const send = async (modelID: string, sessionID: string) => {
+			const event = {
+				agent: "build",
+				headers: {} as Record<string, string>,
+				kind: "chat",
+				model: { id: modelID, providerID: "balancer" },
+				sessionID,
+			};
+			await registry["model.request"](event);
+			return (event as { baseURL?: string }).baseURL;
+		};
+
+		// A pick whose provider is switched off cannot serve the row it names, so
+		// holding it would only leave a pending mark that never clears. The
+		// request spends it and the row's own head answers.
+		writeUse(db, { alias: "a", providerID: "p2" });
+		setAccountEnabled(db, "p2", "a", false);
+		expect(await send("alpha-1", "row-a")).toBe("https://p1.invalid/v1");
+		expect(usePinFor(db)).toBeUndefined();
 	});
 });
 

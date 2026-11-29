@@ -36,7 +36,7 @@ import {
 	writeMove,
 	writeSetEnabled,
 	writeSetFreeOnly,
-	writeUse,
+	writeUseWithAuthority,
 } from "./writes";
 
 type Pair = { providerID: string; alias: string };
@@ -351,7 +351,7 @@ export async function registerBalancerRpc({
 
 		use: async (input) => {
 			const { providerID, alias } = input as Pair;
-			return writeUse(db, { alias, providerID });
+			return writeUseWithAuthority(ctx, db, { alias, providerID });
 		},
 	});
 

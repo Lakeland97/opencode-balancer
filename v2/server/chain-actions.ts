@@ -24,6 +24,7 @@ import {
 import { modelUnavailable } from "./model-availability";
 import { servedFor } from "./route-memory";
 import { enabledAccounts } from "./selection";
+import { usePinFor } from "./use-pin";
 
 const DEFAULT_CHAIN_PACKAGE = "@opencode/ai/providers/openai-compatible";
 
@@ -111,6 +112,82 @@ function store(
 		targets,
 	});
 	invalidateCatalog();
+}
+
+/**
+ * Make a provider a target of one row, for a pick that names it.
+ *
+ * `use` is an instruction about where the next request starts, so a pick for a
+ * provider this row did not hold has to hand the row that provider rather than
+ * leave the user with a pick routing cannot spend. The model is the family's own
+ * on that provider when it publishes one; otherwise the closest name it routes
+ * (which is how a free spelling or a re-tagged build is found).
+ *
+ * The wire format is still checked: a request shaped for one package cannot be
+ * sent to a provider speaking another, so a mismatch is reported rather than
+ * quietly stored and failed.
+ */
+export async function adoptTarget(
+	ctx: Context,
+	db: Database,
+	family: ModelFamily,
+	providerID: string,
+): Promise<ActionResult & { adopted?: boolean }> {
+	const current = rowTargets(db, family);
+	if (current.some((target) => target.providerID === providerID)) {
+		return {
+			message: `${providerID} is already a target of ${family.key}.`,
+			ok: true,
+		};
+	}
+	const list = await ctx.model.list();
+	const candidates = list.data.filter(
+		(model) =>
+			model.providerID === providerID &&
+			(!model.type || model.type === "chat") &&
+			model.enabled !== false &&
+			typeof model.settings?.baseURL === "string" &&
+			(model.package ?? DEFAULT_CHAIN_PACKAGE) === family.package,
+	);
+	if (candidates.length === 0) {
+		return {
+			message: `${providerID} has no ${family.package} model to send ${family.key} to.`,
+			ok: false,
+		};
+	}
+	const match = matchModel(
+		family.key,
+		candidates.map((model) => ({
+			modelID: model.modelID,
+			name: model.name ?? model.modelID,
+		})),
+	);
+	// The row's own model on that provider when it publishes one; otherwise the
+	// closest name it routes. A pick has to be able to spend somewhere — a
+	// provider that dropped this exact id may still serve it under another —
+	// and a refusal in the provider's own words is more use than a pick that
+	// silently does nothing.
+	const record =
+		(match &&
+			candidates.find((model) => model.modelID === match.model.modelID)) ??
+		[...candidates].sort(
+			(left, right) =>
+				left.modelID.length - right.modelID.length ||
+				left.modelID.localeCompare(right.modelID),
+		)[0];
+	store(db, family, [
+		...current,
+		{
+			baseURL: (record.settings?.baseURL ?? "").replace(/\/+$/, ""),
+			modelID: record.modelID,
+			providerID,
+		},
+	]);
+	return {
+		adopted: true,
+		message: `Added ${providerID} ${record.modelID} to ${family.key}.`,
+		ok: true,
+	};
 }
 
 /**
@@ -389,6 +466,8 @@ function targetState(
 	db: Database,
 	target: { providerID: string; modelID: string; available?: boolean },
 	familyKey: string,
+	/** The provider the user picked for this row's next request, if any. */
+	picked?: string,
 ): string {
 	// The model itself is gone from the connector, or a provider refused this
 	// exact pair (a price gate writes the same mark). Either way nothing can be
@@ -416,6 +495,13 @@ function targetState(
 	const parked = accounts.some((account) => account.rateLimitedUntil != null);
 
 	const state = ready ? "available" : parked ? "limited" : "unavailable";
+	// A pick is the row's next start, so the row has to say so before the request
+	// happens. Its credential row already reads `pending`; a row that kept saying
+	// `in use` about the target that answered *last* made the button look inert
+	// even when the pick was recorded. `pending` is the newer statement, so it
+	// outranks `in use` exactly as it does in the credential list.
+	if (picked === target.providerID)
+		return state === "available" ? "pending" : `pending, ${state}`;
 	// A parked target that also served is both facts, spelled the way the
 	// credential rows spell them, rather than one word hiding the other.
 	if (inUse) return state === "available" ? "in use" : `in use, ${state}`;
@@ -457,6 +543,9 @@ export async function listChainRows(
 	db: Database,
 ): Promise<ChainRow[]> {
 	const catalog = await loadCatalog(ctx, db);
+	// Read once per listing: every target of the picked provider shows the pick,
+	// so the panel cannot disagree with itself row by row.
+	const picked = usePinFor(db)?.providerID;
 	return catalog.families.map((family) => {
 		const targets = resolveChain(db, family);
 		const windows = targets
@@ -489,7 +578,7 @@ export async function listChainRows(
 					name: resolved.name,
 					providerID: target.providerID,
 					resolved: resolved.id,
-					state: targetState(db, target, family.key),
+					state: targetState(db, target, family.key, picked),
 				};
 			}),
 		};
