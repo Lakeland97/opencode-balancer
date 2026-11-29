@@ -72,12 +72,15 @@ export default Plugin.define({
 		// Keep up with credentials added, removed, or switched while OpenCode is
 		// running. A sync that changes something rebuilds the provider, so a key
 		// connected mid-session can start serving without a restart.
-		const resync = async () => {
+		const resync = async (trigger?: "credential" | "provider") => {
 			const result = await syncAccounts(ctx, db);
-			// Only a real change rebuilds the host's models. Rebuilding on every
-			// provider event would make the reload's own echo look like a change,
-			// and the two would keep waking each other up forever.
-			if (result.imported > 0 || result.pruned > 0) {
+			// A credential change rebuilds the host's models because a target may
+			// have gained or lost a key. A provider change can add or remove a
+			// model without touching any account — discovery is exactly that —
+			// so it re-reads the declarations too. `syncDeclarations` compares
+			// the row set and stays quiet when nothing changed, which is what
+			// keeps its own reload echo from looping.
+			if (result.imported > 0 || result.pruned > 0 || trigger === "provider") {
 				await syncDeclarations({ ctx, db });
 			}
 		};
