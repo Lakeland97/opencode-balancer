@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
 	compactionReserve,
+	cutFor,
 	DEFAULT_PERCENT,
 	effectiveThreshold,
 	migrateLimits,
@@ -44,25 +45,25 @@ describe("where the conversation is cut", () => {
 		).toBe(230_000);
 	});
 
-	test("the buffer is a share of the limit, not of the window", () => {
-		// The reserve is 20k whatever the model holds, because the limit is the
-		// same either way and 5% of it is below the floor; the window only clamps
-		// what is left of it.
+	test("the buffer is a share of the window, not of the limit", () => {
+		// A 25% limit on a model holding 200k cuts at 200k, so 20% is 40k of that
+		// window — 160k — not 50k of a limit the model cannot reach.
 		expect(
 			effectiveThreshold({
-				buffer: { percent: 5 },
+				buffer: { percent: 20 },
 				globalLimit: { percent: 25 },
 				realContext: 200_000,
 			}),
-		).toBe(180_000);
-		// The same limit on a model that can hold all of it.
+		).toBe(160_000);
+		// The same limit on a model that can hold all of it: now the limit is the
+		// window, so the share is 50k and the cut is 200k.
 		expect(
 			effectiveThreshold({
-				buffer: { percent: 5 },
+				buffer: { percent: 20 },
 				globalLimit: { percent: 25 },
 				realContext: 1_000_000,
 			}),
-		).toBe(230_000);
+		).toBe(200_000);
 	});
 
 	test("with nothing set, the limit is a fifth of the declared window", () => {
@@ -91,13 +92,15 @@ describe("where the conversation is cut", () => {
 
 	test("a limit past the model's window is clamped to it first", () => {
 		// 30% of the declared 1M is 300k, but this model only holds 200k, so the
-		// cut starts from 200k and takes the 30k reserve off that.
+		// cut starts from 200k. The reserve is a tenth of that window — 20k —
+		// not a tenth of the 300k the limit asked for: a share of a limit the
+		// model cannot reach keeps more room free than the share says.
 		expect(
 			effectiveThreshold({
 				globalLimit: { percent: 30 },
 				realContext: 200_000,
 			}),
-		).toBe(170_000);
+		).toBe(180_000);
 	});
 
 	test("a limit given in tokens is that size, wherever it is set", () => {
@@ -127,12 +130,14 @@ describe("where the conversation is cut", () => {
 	test("the reserve never takes more than a quarter of what the model holds", () => {
 		// The cut may not sit at the model's last token: compacting is another
 		// request against the same model, and it carries the conversation with it.
+		// A limit of the whole declared 1M on a 200k model still reserves only
+		// its own tenth — 20k — because the window is all there is to measure.
 		expect(
 			effectiveThreshold({
 				globalLimit: { percent: 100 },
 				realContext: 200_000,
 			}),
-		).toBe(150_000);
+		).toBe(180_000);
 		// A window too small to give up 20k gives up a quarter instead, rather
 		// than being left with nowhere to hold a conversation.
 		expect(
@@ -237,14 +242,15 @@ describe("when the buffer is enforced", () => {
 				realContext: 1_000_000,
 			}),
 		).toBe(900_000);
-		// The same when the limit asks for more than a smaller model holds.
+		// The same when the limit asks for more than a smaller model holds. The
+		// reserve is the window's tenth, so 200k keeps 20k.
 		expect(
 			effectiveThreshold({
 				bufferEnforcement: "necessary",
 				globalLimit: { percent: 75 },
 				realContext: 200_000,
 			}),
-		).toBe(150_000);
+		).toBe(180_000);
 	});
 
 	test("it governs a buffer the user set just as much", () => {
@@ -485,14 +491,12 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { percent: 10 },
 				ceiling: 200_000,
-				limit: 200_000,
 			}),
 		).toBe(20_000);
 		expect(
 			compactionReserve({
 				buffer: { percent: 10 },
 				ceiling: 1_000_000,
-				limit: 1_000_000,
 			}),
 		).toBe(100_000);
 	});
@@ -502,7 +506,6 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { tokens: 40_000 },
 				ceiling: 200_000,
-				limit: 200_000,
 			}),
 		).toBe(40_000);
 		// A model that reports very little keeps room to hold a conversation.
@@ -510,7 +513,6 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { tokens: 40_000 },
 				ceiling: 100_000,
-				limit: 100_000,
 			}),
 		).toBe(25_000);
 	});
@@ -523,7 +525,6 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { percent: 1 },
 				ceiling: 250_000,
-				limit: 250_000,
 			}),
 		).toBe(20_000);
 		// A 30k window cannot spare 20k, so the quarter cap decides.
@@ -531,7 +532,6 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { percent: 1 },
 				ceiling: 30_000,
-				limit: 30_000,
 			}),
 		).toBe(7_500);
 		// A size below the floor is raised the same way.
@@ -539,7 +539,6 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { tokens: 200 },
 				ceiling: 200_000,
-				limit: 200_000,
 			}),
 		).toBe(20_000);
 		// A window too small to spare the floor keeps its quarter: a cut with
@@ -548,15 +547,12 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { percent: 1 },
 				ceiling: 2_000,
-				limit: 2_000,
 			}),
 		).toBe(500);
 	});
 
 	test("the built-in rule is above the prompt, so the floor never touches it", () => {
-		expect(compactionReserve({ ceiling: 100_000, limit: 100_000 })).toBe(
-			20_000,
-		);
+		expect(compactionReserve({ ceiling: 100_000 })).toBe(20_000);
 	});
 
 	test("the floor holds whatever was measured", () => {
@@ -567,7 +563,6 @@ describe("the buffer", () => {
 			compactionReserve({
 				buffer: { tokens: 500 },
 				ceiling: 200_000,
-				limit: 200_000,
 				promptTokens: 3_000,
 			}),
 		).toBe(20_000);
@@ -631,6 +626,39 @@ describe("the buffer", () => {
 		).run();
 		expect(readBuffer(db)).toBe("lots");
 		expect(readBufferSpec(db)).toBeUndefined();
+	});
+});
+
+describe("a limit above the window the request lands in", () => {
+	// A 272k limit on a 200k row: the cut lands at 200k. A 10% buffer used to be
+	// 10% of the 272k, which is 27.2k, so the cut read 173k — a percentage of a
+	// limit the model could not reach, leaving more room free than the share
+	// asked for. It is 10% of the 200k the conversation actually has.
+	test("takes its share from the window, not from the limit", () => {
+		expect(
+			effectiveThreshold({
+				buffer: { percent: 10 },
+				globalLimit: { tokens: 272_000 },
+				realContext: 200_000,
+			}),
+		).toBe(180_000);
+	});
+
+	test("and the built-in tenth is a tenth of the window too", () => {
+		expect(
+			effectiveThreshold({
+				globalLimit: { tokens: 272_000 },
+				realContext: 200_000,
+			}),
+		).toBe(180_000);
+	});
+
+	test("the panel's readout computes the same cut", () => {
+		expect(cutFor("272", "10%", "always", 200_000)).toBe(180_000);
+		// A limit below the window is untouched by the rule: nothing clamps it,
+		// so the share has the limit itself to measure — 10% of 400k on a model
+		// that holds 1M.
+		expect(cutFor("400", "10%", "always", 1_000_000)).toBe(360_000);
 	});
 });
 

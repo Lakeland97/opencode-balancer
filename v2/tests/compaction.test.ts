@@ -134,11 +134,12 @@ describe("when a conversation is compacted", () => {
 		const db = freshDb();
 		setLimit(db, "30%");
 		// 30% of the declared 1M is 300k, but this connector holds 200k, so the
-		// cut starts there and takes the 30k reserve off it.
+		// cut starts there. The reserve is a tenth of that window — 20k — and
+		// not of the 300k the limit asked for, so the cut is 180k.
 		const { compacted, handle } = harness(db, { ...TARGET, context: 200_000 });
 
-		expect(await handle(step("s1", { input: 169_999 }))).toBe(false);
-		expect(await handle(step("s1", { input: 170_000 }))).toBe(true);
+		expect(await handle(step("s1", { input: 179_999 }))).toBe(false);
+		expect(await handle(step("s1", { input: 180_000 }))).toBe(true);
 		expect(compacted).toEqual(["s1"]);
 	});
 

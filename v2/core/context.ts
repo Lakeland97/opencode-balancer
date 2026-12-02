@@ -369,10 +369,15 @@ const MIN_COMPACT_BUFFER = 20_000;
  * Compacting is another request against the same model, and it carries the
  * conversation with it, so cutting at the model's very last token leaves that
  * request nowhere to go — which is how a compaction trips the overflow failure it
- * was meant to prevent. The reserve comes off the limit, so a share of it is a
- * share of the cut the user asked for (`5%` of a 250k limit is 12.5k) and a size
- * is that many tokens; the built-in one is a tenth of the limit or 20k, whichever
- * is larger.
+ * was meant to prevent.
+ *
+ * The reserve is measured against what the cut can actually land on, never
+ * against a limit that asks for more than the model holds. A share is a share of
+ * the window the conversation is really in (`10%` of a 200k window is 20k), so a
+ * configured 272k on that window cuts at 180k rather than 173k: taking the share
+ * off the larger, unreachable figure kept more room free than the percentage
+ * said, and the number in the panel read like a tenth of a limit the model never
+ * had. A size is that many tokens.
  *
  * A reserve below the measured size of the summary instruction is raised to it,
  * so `1%` of a small window cannot leave the prompt the summary sends with
@@ -385,8 +390,6 @@ const MIN_COMPACT_BUFFER = 20_000;
  * already far above it.
  */
 export function compactionReserve(input: {
-	/** The cut the limit asks for, before the model's window clamps it. */
-	limit: number;
 	/** What the cut can actually land on: the model's window, or the limit. */
 	ceiling: number;
 	buffer?: SizeOrShare;
@@ -395,8 +398,8 @@ export function compactionReserve(input: {
 }): number {
 	const requested =
 		input.buffer === undefined
-			? Math.max(Math.round(input.limit / 10), MIN_COMPACT_BUFFER)
-			: Math.max(measure(input.buffer, input.limit), MIN_COMPACT_BUFFER);
+			? Math.max(Math.round(input.ceiling / 10), MIN_COMPACT_BUFFER)
+			: Math.max(measure(input.buffer, input.ceiling), MIN_COMPACT_BUFFER);
 	// The cap comes last, so a window too small to spare the floor keeps a
 	// quarter rather than a reserve with nothing left behind it.
 	return Math.min(requested, Math.round(input.ceiling / 4));
@@ -435,9 +438,11 @@ export function formatTokens(value: number): string {
  * simply that many tokens.
  *
  * What the model can actually hold is the outer bound on the cut, and the buffer
- * comes off whatever survives it — so a 250k limit with a 5% buffer cuts at
- * 237.5k, and the same limit on a 200k model cuts at 187.5k. A limit that asks
- * for more than the model holds starts from the model's window instead.
+ * comes off the window the cut lands in — so a 250k limit with a 5% buffer cuts
+ * at 237.5k, and the same limit on a 200k model cuts at 190k, because the 5% is
+ * 5% of the 200k that model has rather than of a limit it cannot reach. A limit
+ * that asks for more than the model holds starts from the model's window
+ * instead.
  *
  * A limit below what the model holds leaves room of its own, and whether a
  * reserve still comes off it is the user's call (`bufferEnforcement`); at or past
@@ -486,7 +491,6 @@ export function effectiveThreshold(input: {
 		compactionReserve({
 			buffer: input.buffer,
 			ceiling,
-			limit: chosen,
 			promptTokens: input.promptTokens,
 		})
 	);

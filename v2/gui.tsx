@@ -866,7 +866,7 @@ export default Plugin.define({
 						    than on its last token. */}
 						<span
 							style={{ opacity: 0.7 }}
-							title="the room kept free below the cut, so compacting never lands on the model's last token. A size in thousands — 0.5 is five hundred — or a share of the limit, like 5%. Empty keeps the built-in rule: a tenth of the limit or 20k, whichever is larger."
+							title="the room kept free below the cut, so compacting never lands on the model's last token. A size in thousands — 0.5 is five hundred — or a share of the window the cut lands in, like 5%: a 10% buffer on a 200k model keeps 20k free even when the limit above asks for more. Empty keeps the built-in rule: a tenth of that window, or 20k, whichever is larger."
 						>
 							{ctx.t("buffer")}
 						</span>
@@ -878,7 +878,7 @@ export default Plugin.define({
 							}}
 							placeholder="20"
 							style={{ width: "4.5em" }}
-							title="the room kept free below the cut, so compacting never lands on the model's last token. A size in thousands — 0.5 is five hundred — or a share of the limit, like 5%. Empty keeps the built-in rule: a tenth of the limit or 20k, whichever is larger."
+							title="the room kept free below the cut, so compacting never lands on the model's last token. A size in thousands — 0.5 is five hundred — or a share of the window the cut lands in, like 5%: a 10% buffer on a 200k model keeps 20k free even when the limit above asks for more. Empty keeps the built-in rule: a tenth of that window, or 20k, whichever is larger."
 							value={bufferDraft()}
 						/>
 						{/* `20` meaning twenty thousand is worth confirming, since
@@ -905,7 +905,7 @@ export default Plugin.define({
 							>
 								<span
 									style={{ opacity: 0.7 }}
-									title="where the cut actually lands: the limit, less the buffer where the buffer is enforced. Measured against the tightest window this row's targets report, so a model below the limit is cut at what it can actually hold; a row whose window is unknown is measured against the declared 1M."
+									title="where the cut actually lands: what the model can hold — or the limit, whichever is smaller — less the buffer where the buffer is enforced. A share in the buffer above is a share of this number's window, not of a limit the model cannot reach; a row whose window is unknown is measured against the declared 1M."
 								>
 									{ctx.t("at")}
 								</span>
