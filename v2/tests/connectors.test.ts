@@ -906,3 +906,52 @@ describe("borrowing a window from an identical model", () => {
 		).toBe("unknown");
 	});
 });
+
+describe("one model under two billings", () => {
+	// A provider can sell the same weights twice: a namespace that bundles many
+	// vendors' models draws on a subscription, the vendor's own namespace spends
+	// credits. Both spellings drop to one family, so the row has to pick one —
+	// and it used to pick whichever the host listed last, which is how a row
+	// kept spending credits while a subscription covering it sat unused.
+	const both = (order: "bundle-first" | "vendor-first") => {
+		const vendor = model(
+			"p2",
+			"deepseek/deepseek-v4.1-flash",
+			"DeepSeek V4.1 Flash",
+			{
+				context: 200_000,
+			},
+		);
+		const bundle = model(
+			"p2",
+			"cline-pass/deepseek-v4.1-flash",
+			"DeepSeek V4.1 Flash",
+			{ context: 200_000 },
+		);
+		// The bundle hosts other vendors too, which is what marks it as a bundle.
+		const others = [
+			model("p2", "z-ai/glm-5.3", "GLM-5.3", { context: 200_000 }),
+			model("p2", "cline-pass/glm-5.3", "GLM-5.3", { context: 200_000 }),
+			model("p2", "moonshotai/kimi-k3", "Kimi K3", { context: 200_000 }),
+			model("p2", "cline-pass/kimi-k3", "Kimi K3", { context: 200_000 }),
+		];
+		return order === "bundle-first"
+			? [bundle, vendor, ...others]
+			: [vendor, bundle, ...others];
+	};
+
+	for (const order of ["bundle-first", "vendor-first"] as const) {
+		test(`the subscription spelling is taken, listed ${order}`, async () => {
+			const db = freshDb();
+			invalidateCatalog();
+			invalidateRemoteModels();
+			const catalog = await loadCatalog(ctxWith(both(order)), db);
+			const row = catalog.families.find(
+				(family) => family.key === "deepseek-v4.1-flash",
+			);
+			expect(row?.targets.map((target) => target.modelID)).toEqual([
+				"cline-pass/deepseek-v4.1-flash",
+			]);
+		});
+	}
+});

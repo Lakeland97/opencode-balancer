@@ -153,6 +153,29 @@ function freeBase(modelID: string) {
 	return modelFamily(normalizeModel(modelID.replace(/([-_:])free$/i, "")));
 }
 
+/**
+ * Which of two spellings of one model to keep.
+ *
+ * One provider can sell the same weights under two billings: a namespace that
+ * bundles many vendors' models draws on a subscription, the vendor's own
+ * namespace spends credits. Both drop to one family, so one has to be kept, and
+ * keeping the last one the host happened to list meant a row spent credits while
+ * a subscription covering it sat unused.
+ *
+ * The rule is structural, not a list of provider names: the bundle (a namespace
+ * that hosts more than one vendor) wins over the vendor's own namespace. When
+ * neither is a bundle, the listing order stands.
+ */
+function preferredSpelling(
+	incoming: { modelID: string },
+	held: { modelID: string },
+	namespaces: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+	const breadth = (modelID: string) =>
+		namespaces.get(modelID.split("/")[0] ?? "")?.size ?? 1;
+	return breadth(incoming.modelID) > breadth(held.modelID);
+}
+
 /** Distinguishes rows that exist in more than one wire format. */
 function labelSuffix(pkg: string) {
 	return pkg === DEFAULT_PACKAGE ? "" : ` (${packageTag(pkg)})`;
@@ -458,6 +481,19 @@ export async function loadCatalog(
 
 	const groups = new Map<string, Group>();
 
+	// Which vendors each id namespace sells. A namespace that hosts many
+	// vendors bundles them (a subscription tier); a vendor's own namespace hosts
+	// only itself (sold against credits). This is what tells the two spellings
+	// of one model apart without naming either provider.
+	const namespaces = new Map<string, Set<string>>();
+	for (const model of models.data) {
+		const [head, ...rest] = model.modelID.split("/");
+		if (!head || rest.length === 0) continue;
+		const set = namespaces.get(head) ?? new Set<string>();
+		set.add((rest[0] ?? "").split("-")[0] ?? "");
+		namespaces.set(head, set);
+	}
+
 	for (const model of models.data) {
 		const providerID = model.providerID;
 		if (providerID === BALANCER_PROVIDER_ID) continue;
@@ -519,7 +555,10 @@ export async function loadCatalog(
 			(entry) => entry.providerID === providerID,
 		);
 		if (taggedRoute >= 0) {
-			if (exact) group.routes[taggedRoute] = route;
+			const held = group.routes[taggedRoute];
+			if (exact && held && preferredSpelling(route, held, namespaces)) {
+				group.routes[taggedRoute] = route;
+			}
 		} else {
 			group.routes.push(route);
 		}

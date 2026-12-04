@@ -986,6 +986,40 @@ describe("use has authority over the rows it names", () => {
 		expect(row?.targets.map((target) => target.providerID)).toEqual(["p1"]);
 	});
 
+	test("one provider's subscription tier is preferred over its credit tier", async () => {
+		const db = freshDb();
+		// The same weights under two billings: `cline-pass/…` draws on a
+		// subscription, the bare vendor id spends credits. They normalise to one
+		// family and both score exactly, so the winner was whichever the host
+		// listed first — a row pointed at credits while the subscription paid.
+		// The bundle namespace is recognisable without naming it: it hosts many
+		// vendors' models, where a vendor namespace hosts only its own.
+		const rpc = await handlers(db, [
+			model(
+				"p1",
+				"deepseek-v4.1-flash",
+				1_000_000,
+				PACKAGE,
+				"DeepSeek V4.1 Flash",
+			),
+			// The vendor namespaces: one vendor each.
+			model("p2", "deepseek/deepseek-v4.1-flash", 200_000, PACKAGE),
+			model("p2", "z-ai/glm-5.3", 200_000, PACKAGE),
+			model("p2", "moonshotai/kimi-k3", 200_000, PACKAGE),
+			// The bundle namespace: the same vendors' models under one prefix.
+			model("p2", "cline-pass/deepseek-v4.1-flash", 200_000, PACKAGE),
+			model("p2", "cline-pass/glm-5.3", 200_000, PACKAGE),
+			model("p2", "cline-pass/kimi-k3", 200_000, PACKAGE),
+		]);
+
+		await rpc.use({ alias: "a", providerID: "p2" });
+
+		const after = (await rpc.chains({})) as { rows: ChainRow[] };
+		const row = after.rows.find((entry) => entry.key === "deepseek-v4.1-flash");
+		const target = row?.targets.find((entry) => entry.providerID === "p2");
+		expect(target?.modelID).toBe("cline-pass/deepseek-v4.1-flash");
+	});
+
 	test("a picked credential that was switched off is switched back on", async () => {
 		const db = freshDb();
 		const rpc = await handlers(db, both);
@@ -1018,5 +1052,5 @@ describe("use has authority over the rows it names", () => {
 
 type ChainRow = {
 	key: string;
-	targets: Array<{ providerID: string; state: string }>;
+	targets: Array<{ providerID: string; modelID?: string; state: string }>;
 };
