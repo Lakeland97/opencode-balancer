@@ -160,6 +160,16 @@ describe("modelBrand", () => {
 		expect(modelBrand("deepseek-v4.1-flash")).toBe("deepseek");
 		expect(modelBrand("kimi-k3.1-pro")).toBe("kimi");
 	});
+
+	test("a vendor prefix is not part of the brand", () => {
+		// A row labelled with its raw id would otherwise brand itself
+		// `deepseek/deepseek`, a third DeepSeek header beside `DeepSeek` and
+		// `deepseek` for the same vendor.
+		expect(modelBrand("deepseek/deepseek-v4.1-flash-1017-free")).toBe(
+			"deepseek",
+		);
+		expect(modelBrand("anthropic/claude-sonnet-5.5")).toBe("claude");
+	});
 });
 
 describe("groupByBrand", () => {
@@ -184,6 +194,26 @@ describe("groupByBrand", () => {
 		expect(grouped[1]?.rows.map((row) => row.label)).toEqual([
 			"DeepSeek V4 Pro",
 		]);
+	});
+
+	test("the same vendor is one header whatever its spelling", () => {
+		// The panel showed three DeepSeek headers: the human label, a raw id in
+		// lower case, and a vendor-prefixed raw id. One vendor, one header.
+		const rows = [
+			{ label: "DeepSeek V4 Flash" },
+			{ label: "DeepSeek V4.1 Flash" },
+			{ label: "deepseek-v3.2-tee" },
+			{ label: "deepseek-v4.1-flash-eco" },
+			{ label: "deepseek/deepseek-v4.1-flash-1017-free" },
+		];
+		const grouped = groupByBrand(rows);
+
+		const headers = grouped.filter((group) => group.brand);
+		expect(headers).toHaveLength(1);
+		expect(headers[0]?.rows).toHaveLength(5);
+		// The header keeps the vendor's own capitalisation rather than the
+		// lower-case of whichever raw id happened to sort first.
+		expect(headers[0]?.brand).toBe("DeepSeek");
 	});
 
 	test("an empty list has no groups", () => {

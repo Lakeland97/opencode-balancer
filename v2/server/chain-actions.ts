@@ -162,19 +162,22 @@ export async function adoptTarget(
 			name: model.name ?? model.modelID,
 		})),
 	);
-	// The row's own model on that provider when it publishes one; otherwise the
-	// closest name it routes. A pick has to be able to spend somewhere — a
-	// provider that dropped this exact id may still serve it under another —
-	// and a refusal in the provider's own words is more use than a pick that
-	// silently does nothing.
-	const record =
-		(match &&
-			candidates.find((model) => model.modelID === match.model.modelID)) ??
-		[...candidates].sort(
-			(left, right) =>
-				left.modelID.length - right.modelID.length ||
-				left.modelID.localeCompare(right.modelID),
-		)[0];
+	// The row's own model on that provider, when it publishes one. There is no
+	// fallback: sorting the provider's ids by length and taking the first
+	// attached whatever happened to be shortest (`openai/o3`, for a real
+	// catalogue) to rows of every shape. A target that names a model the row
+	// does not mean is worse than no target — it routes, succeeds, and answers
+	// as the wrong model. A provider that dropped this exact id may still serve
+	// it under another name, but only a real match says so.
+	const record = match
+		? candidates.find((model) => model.modelID === match.model.modelID)
+		: undefined;
+	if (!record) {
+		return {
+			message: `${providerID} has no model matching ${family.key}.`,
+			ok: false,
+		};
+	}
 	store(db, family, [
 		...current,
 		{

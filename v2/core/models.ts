@@ -197,9 +197,17 @@ export function isFreeModel(model: { cost?: unknown; modelID: string }) {
  * brand is the first word when the label has one (`Claude Fable 5.2`), and
  * otherwise whatever precedes the first hyphen (`GLM-5.3`, `gpt-5`). A version
  * that trails the brand (`Qwen3.7`) is dropped either way.
+ *
+ * A label that is a raw model id (`deepseek/deepseek-v4.1-flash-1017-free`,
+ * `anthropic/claude-sonnet-5.5`) carries the vendor as its first path segment.
+ * Taking the whole first word there brands the vendor `deepseek/deepseek`,
+ * a header of its own beside the vendor's human labels.
  */
 export function modelBrand(label: string) {
-	const first = label.trim().split(/\s+/)[0] ?? label;
+	// A path prefix names the vendor, not the brand: `deepseek/deepseek-…` is
+	// DeepSeek's own model under DeepSeek's own namespace.
+	const withoutVendor = label.trim().split("/").slice(1).join("/") || label;
+	const first = withoutVendor.trim().split(/\s+/)[0] ?? withoutVendor;
 	const head = first.split("-")[0] ?? first;
 	const stripped = head.replace(/[\d.].*$/, "").replace(/[^A-Za-z]+$/, "");
 	if (stripped.length >= 2) return stripped;
@@ -224,25 +232,34 @@ export type BrandGroup<T> = {
 export function groupByBrand<T extends { label: string }>(
 	rows: readonly T[],
 ): Array<BrandGroup<T>> {
-	const groups = new Map<string, T[]>();
+	// Vendors spell themselves both ways — `DeepSeek V4 Flash` in a published
+	// name, `deepseek-v4.1-flash` in a raw id — and keying on the exact string
+	// split one vendor into a header per spelling. The key folds case; the
+	// header keeps the first spelling that carries a capital, which is the one
+	// the vendor publishes for itself.
+	const groups = new Map<string, { brand: string; rows: T[] }>();
 	for (const row of rows) {
 		const brand = modelBrand(row.label);
-		const list = groups.get(brand) ?? [];
-		list.push(row);
-		groups.set(brand, list);
+		const key = brand.toLowerCase();
+		const group = groups.get(key) ?? { brand, rows: [] };
+		if (!/[A-Z]/.test(group.brand) && /[A-Z]/.test(brand)) {
+			group.brand = brand;
+		}
+		group.rows.push(row);
+		groups.set(key, group);
 	}
 
 	const compare = (a: string, b: string) =>
 		a.localeCompare(b, undefined, { sensitivity: "base" });
 
-	const entered: Array<BrandGroup<T>> = [...groups.entries()]
-		.filter(([, list]) => list.length > 1)
-		.sort((a, b) => compare(a[0], b[0]))
-		.map(([brand, list]) => ({ brand, rows: list }));
+	const entered: Array<BrandGroup<T>> = [...groups.values()]
+		.filter((group) => group.rows.length > 1)
+		.sort((a, b) => compare(a.brand, b.brand))
+		.map((group) => ({ brand: group.brand, rows: group.rows }));
 
 	const singles = [...groups.values()]
-		.filter((list) => list.length === 1)
-		.flat()
+		.filter((group) => group.rows.length === 1)
+		.flatMap((group) => group.rows)
 		.sort((a, b) => compare(a.label, b.label))
 		.map((row) => ({ rows: [row] }));
 

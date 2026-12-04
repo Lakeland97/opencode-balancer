@@ -916,8 +916,8 @@ describe("use has authority over the rows it names", () => {
 
 	test("the row gains the picked provider when it was missing", async () => {
 		const db = freshDb();
-		// p2 sells nothing of the deepseek family, so the row has no route to it
-		// until the pick gives it one.
+		// p2 sells the same model under its own build tag, so the row has a real
+		// route to it once the pick gives it one.
 		const rpc = await handlers(db, [
 			model(
 				"p1",
@@ -927,7 +927,13 @@ describe("use has authority over the rows it names", () => {
 				"DeepSeek V4.1 Flash",
 			),
 			model("p3", "glm-5.3", 200_000, PACKAGE, "GLM 5.3"),
-			model("p2", "p2-extra-1", 200_000, PACKAGE, "P2 Extra"),
+			model(
+				"p2",
+				"deepseek-v4.1-flash-p2",
+				200_000,
+				PACKAGE,
+				"DeepSeek V4.1 Flash P2",
+			),
 		]);
 		const before = (await rpc.chains({})) as { rows: ChainRow[] };
 		const row = before.rows.find(
@@ -953,6 +959,31 @@ describe("use has authority over the rows it names", () => {
 		expect(
 			updated?.targets.find((target) => target.providerID === "p1")?.state,
 		).not.toBe("pending");
+	});
+
+	test("a pick that provider cannot serve is refused, not filled with another model", async () => {
+		const db = freshDb();
+		// p2 sells nothing of the deepseek family. The old behaviour attached
+		// whichever id was shortest — `openai/o3` for a real provider — so the
+		// row claimed to route deepseek through a model that was not deepseek at
+		// all, and every request on that target asked for the wrong model.
+		const rpc = await handlers(db, [
+			model(
+				"p1",
+				"deepseek-v4.1-flash",
+				1_000_000,
+				PACKAGE,
+				"DeepSeek V4.1 Flash",
+			),
+			model("p2", "zzz-unrelated-model", 200_000, PACKAGE, "Unrelated"),
+		]);
+
+		await rpc.use({ alias: "a", providerID: "p2" });
+
+		const after = (await rpc.chains({})) as { rows: ChainRow[] };
+		const row = after.rows.find((entry) => entry.key === "deepseek-v4.1-flash");
+		// The row keeps only the provider that actually serves it.
+		expect(row?.targets.map((target) => target.providerID)).toEqual(["p1"]);
 	});
 
 	test("a picked credential that was switched off is switched back on", async () => {
