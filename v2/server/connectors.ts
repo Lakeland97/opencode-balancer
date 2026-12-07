@@ -604,6 +604,18 @@ export async function loadCatalog(
 		if (!baseURL) continue;
 		const pkg = sibling?.package ?? meta?.package ?? DEFAULT_PACKAGE;
 
+		// A provider that declares no models of its own is catalogue-only, and
+		// the feed is the only thing that can give it rows. One that declares
+		// models has already said which catalogue it sells: Cline publishes its
+		// 15 ClinePass models in the config and a separate pay-per-use feed of
+		// 446 credit ids, and taking the feed as rows made 446 rows that could
+		// only answer "insufficient credits". Discovery still supplies windows
+		// and prices for ids the config already names, which is evidence, not a
+		// source of new rows.
+		const declaredCount = models.data.filter(
+			(model) => model.providerID === providerID,
+		).length;
+
 		for (const entry of listed) {
 			if (!isChatCatalogueEntry(entry.id)) continue;
 			const family = modelFamily(entry.id);
@@ -611,6 +623,7 @@ export async function loadCatalog(
 			const entryPackage = wirePackage(pkg, entry.endpoints);
 			const tagged = entryPackage !== DEFAULT_PACKAGE;
 			const key = tagged ? `${family}-${packageTag(entryPackage)}` : family;
+			if (declaredCount > 0 && !groups.has(key)) continue;
 			const group = groups.get(key) ?? {
 				family,
 				label: entry.name ?? entry.id,

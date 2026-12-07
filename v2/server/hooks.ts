@@ -1250,10 +1250,19 @@ function consumePick(
 	const route = family.targets.find(
 		(target) => target.providerID === pin.providerID,
 	);
+	const accounts = enabledAccounts(db, pin.providerID);
+	// A credential the provider has actually refused has answered the pick, even
+	// though it stays enabled: a spent balance and a revoked key both read as
+	// "can serve" until something tries. Holding the pick through that left the
+	// row saying `pending` for days — the request walked past the parked
+	// credential every turn, and the pick was restored every turn, so the pin
+	// never cleared and no handoff ever happened.
+	const parked = accounts.some((account) => account.rateLimitedUntil != null);
 	if (
 		route === undefined ||
 		route.available === false ||
-		enabledAccounts(db, pin.providerID).length === 0
+		accounts.length === 0 ||
+		parked
 	) {
 		takeUsePin(db);
 		return false;

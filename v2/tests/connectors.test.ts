@@ -65,6 +65,9 @@ const twoConnectors = [
 
 beforeEach(() => {
 	invalidateCatalog();
+	// The provider catalogue is cached for ten minutes across the whole process,
+	// so one test's feed answer would otherwise stand in for another's.
+	invalidateRemoteModels();
 });
 
 describe("catalog rows", () => {
@@ -954,4 +957,86 @@ describe("one model under two billings", () => {
 			]);
 		});
 	}
+});
+
+describe("a pay-per-use feed does not invent rows", () => {
+	// Cline publishes two catalogues: the models its subscription covers, which
+	// are written down in the config, and a pay-per-use feed at `{base}/models`
+	// carrying 446 credit-only ids. Reading the feed as rows synthesised a row
+	// per credit id, each of which can only ever answer "insufficient credits".
+	test("an id only the feed knows is not turned into a row", async () => {
+		const db = freshDb();
+		invalidateCatalog();
+		invalidateRemoteModels();
+		const host = [
+			model("p2", "cline-pass/deepseek-v4-pro", "DeepSeek V4 Pro", {
+				context: 200_000,
+			}),
+		];
+		const original = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					data: [
+						{ id: "cline-pass/deepseek-v4-pro" },
+						// A credits id the config never declares.
+						{ id: "z-ai/glm-5.4" },
+					],
+				}),
+				{ headers: { "content-type": "application/json" }, status: 200 },
+			)) as unknown as typeof fetch;
+		try {
+			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			const catalog = await loadCatalog(ctxWith(host), db);
+			const keys = catalog.families.map((family) => family.key);
+			expect(keys).toContain("deepseek-v4-pro");
+			// The feed's extra id must not exist as a row of its own.
+			expect(keys).not.toContain("glm-5.4");
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
+	test("a model the config declared still gets the feed's window", async () => {
+		const db = freshDb();
+		invalidateCatalog();
+		invalidateRemoteModels();
+		const host = [
+			model("p2", "cline-pass/deepseek-v4-pro", "DeepSeek V4 Pro", {
+				context: 200_000,
+			}),
+		];
+		const original = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					data: [
+						{
+							context_window: 400_000,
+							id: "cline-pass/deepseek-v4-pro",
+						},
+					],
+				}),
+				{ headers: { "content-type": "application/json" }, status: 200 },
+			)) as unknown as typeof fetch;
+		try {
+			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			const catalog = await loadCatalog(ctxWith(host), db);
+			const family = catalog.families.find(
+				(entry) => entry.key === "deepseek-v4-pro",
+			);
+			const route = family?.targets.find(
+				(target) => target.providerID === "p2",
+			);
+			// Discovery still supplies the window: it is evidence, not a source
+			// of new rows.
+			expect(route?.context).toBe(400_000);
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
 });

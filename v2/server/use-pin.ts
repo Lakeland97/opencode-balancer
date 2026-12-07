@@ -15,7 +15,8 @@ import { now } from "../core/time";
  * note and the trail, so every request starts on the picked target while it can
  * serve; a refusal inside the request then fails over from there in the usual
  * way. It outlives a reload and is not erased by an answer — only by another
- * pick — because it is an instruction from the user, not a hint.
+ * pick, or by the credential proving it cannot serve — because it is an
+ * instruction from the user, not a hint.
  */
 export type UsePin = { providerID: string; alias: string; at: number };
 

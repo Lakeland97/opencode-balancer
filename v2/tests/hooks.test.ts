@@ -697,6 +697,31 @@ describe("a pick made for one row", () => {
 		expect(await send("alpha-1", "row-a")).toBe("https://p1.invalid/v1");
 		expect(usePinFor(db)).toBeUndefined();
 	});
+
+	test("a pick whose credential was parked by a refusal is spent", async () => {
+		const { db, registry } = await twoRows();
+		const send = async (modelID: string, sessionID: string) => {
+			const event = {
+				agent: "build",
+				headers: {} as Record<string, string>,
+				kind: "chat",
+				model: { id: modelID, providerID: "balancer" },
+				sessionID,
+			};
+			await registry["model.request"](event);
+			return (event as { baseURL?: string }).baseURL;
+		};
+
+		// A pick that an enabled, unparked credential cannot honour is held for
+		// the request it was meant for. But once the provider has actually
+		// refused — a spent balance, a revoked key — the pick has been answered,
+		// and holding it leaves the row reading `pending` for days without moving.
+		writeUse(db, { alias: "a", providerID: "p2" });
+		markRateLimited(db, "p2", "a", 60_000, "insufficient credits");
+
+		expect(await send("alpha-1", "row-a")).toBe("https://p1.invalid/v1");
+		expect(usePinFor(db)).toBeUndefined();
+	});
 });
 
 describe("two models in one session", () => {
