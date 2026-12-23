@@ -742,6 +742,51 @@ describe("context limit rpc", () => {
 		).toBe("");
 	});
 
+	test("contextMode and contextLimit answer the panel's first read", async () => {
+		const db = freshDb();
+		const rpc = await handlers(db);
+		await rpc.contextMode({});
+		await rpc.contextLimit({});
+	});
+	test("the context mode and rolling keep round-trip, and bad values are refused", async () => {
+		const rpc = await handlers(freshDb());
+		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "compact" });
+
+		const rolling = (await rpc.setContextMode({ value: "rolling" })) as {
+			ok: boolean;
+		};
+		expect(rolling.ok).toBe(true);
+		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "rolling" });
+
+		const badMode = (await rpc.setContextMode({ value: "sometimes" })) as {
+			message: string;
+			ok: boolean;
+		};
+		expect(badMode.ok).toBe(false);
+		expect(badMode.message.length).toBeGreaterThan(0);
+		expect(((await rpc.contextMode({})) as { mode: string }).mode).toBe(
+			"rolling",
+		);
+
+		const keep = (await rpc.setContextKeep({ value: "20" })) as {
+			ok: boolean;
+		};
+		expect(keep.ok).toBe(true);
+		expect(await rpc.contextMode({})).toEqual({ keep: "20", mode: "rolling" });
+
+		// A share has no base to be a share of in a keep, so it is refused and
+		// leaves the stored value alone.
+		const badKeep = (await rpc.setContextKeep({ value: "10%" })) as {
+			message: string;
+			ok: boolean;
+		};
+		expect(badKeep.ok).toBe(false);
+		expect(badKeep.message.length).toBeGreaterThan(0);
+		expect(await rpc.contextMode({})).toEqual({ keep: "20", mode: "rolling" });
+
+		await rpc.setContextKeep({ value: "" });
+		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "rolling" });
+	});
 	test("a model's own size is accepted and kept as typed", async () => {
 		const rpc = await handlers(freshDb());
 

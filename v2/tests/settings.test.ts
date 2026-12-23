@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import {
 	readBuffer,
 	readBufferEnforcement,
+	readContextKeep,
+	readContextKeepTokens,
+	readContextMode,
 	readLimit,
 	readModelLimit,
 } from "../core/context";
@@ -14,7 +17,9 @@ import {
 	writeBalancing,
 	writeBufferEnforcement,
 	writeContextBuffer,
+	writeContextKeep,
 	writeContextLimit,
+	writeContextMode,
 	writeModelLimit,
 	writeRebalance,
 	writeRebalanceAuto,
@@ -70,5 +75,53 @@ describe("setting writes", () => {
 		const db = freshDb();
 		writeBalancing(db, true);
 		expect(getBalancingEnabled(db)).toBe(true);
+	});
+	test("the context mode writes, logs and refuses anything else", () => {
+		const db = freshDb();
+		expect(writeContextMode(db, "rolling")).toEqual({
+			message:
+				"Context mode is rolling: a conversation at its limit drops to its newest turns.",
+			ok: true,
+		});
+		expect(readContextMode(db)).toBe("rolling");
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "context mode rolling",
+		});
+
+		expect(writeContextMode(db, "compact")).toEqual({
+			message:
+				"Context mode is compact: a conversation at its limit is summarised.",
+			ok: true,
+		});
+		expect(readContextMode(db)).toBe("compact");
+
+		const before = readLog().length;
+		expect(writeContextMode(db, "sometimes").ok).toBe(false);
+		expect(readContextMode(db)).toBe("compact");
+		expect(readLog()).toHaveLength(before);
+	});
+	test("the rolling keep writes a size, reports it in tokens, and clears to the default", () => {
+		const db = freshDb();
+		expect(writeContextKeep(db, "20")).toEqual({
+			message: "The rolling keep is 20k tokens.",
+			ok: true,
+		});
+		expect(readContextKeep(db)).toBe("20");
+		expect(readContextKeepTokens(db)).toBe(20_000);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "the rolling keep is 20k tokens",
+		});
+
+		expect(writeContextKeep(db, "10%").ok).toBe(false);
+		expect(readContextKeep(db)).toBe("20");
+
+		expect(writeContextKeep(db, "")).toEqual({
+			message: "The rolling keep is back to the default (15k tokens).",
+			ok: true,
+		});
+		expect(readContextKeep(db)).toBeUndefined();
+		expect(readContextKeepTokens(db)).toBe(15_000);
 	});
 });

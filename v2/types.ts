@@ -29,6 +29,8 @@ export type Listed = { accounts: Account[] };
 export type Reply = { ok: boolean; message: string };
 export type ContextState = { value: string };
 export type BufferState = { enforce: string; value: string };
+/** The context mode (`compact` or `rolling`) and the rolling keep as typed. */
+export type ContextModeState = { keep: string; mode: string };
 export type RebalanceState = {
 	auto: boolean;
 	/** When the client's balance next lapses, in ms; 0 when nothing is counting down. */

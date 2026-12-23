@@ -5,6 +5,8 @@ import { getStoredChain, saveChain } from "../core/chains";
 import {
 	readBuffer,
 	readBufferEnforcement,
+	readContextKeep,
+	readContextMode,
 	readLimit,
 	readModelLimit,
 } from "../core/context";
@@ -132,6 +134,48 @@ describe("command read parity", () => {
 		expect(out).toContain("Context limit: 200");
 		expect(out).toContain("Buffer: 20");
 		expect(out).toContain("at 180k");
+	});
+	test("mode and keep commands write the rolling settings and show in settings", async () => {
+		const db = freshDb();
+		const mode = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "mode rolling",
+		});
+		expect(mode).toContain("rolling");
+		expect(readContextMode(db)).toBe("rolling");
+
+		const refused = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "mode sometimes",
+		});
+		expect(refused).toContain("compact");
+		expect(readContextMode(db)).toBe("rolling");
+
+		const keep = await runCommand({ ctx: {} as never, db, raw: "keep 20" });
+		expect(keep).toContain("20k");
+		expect(readContextKeep(db)).toBe("20");
+
+		const out = await runCommand({ ctx: {} as never, db, raw: "settings" });
+		expect(out).toContain("Context mode: rolling");
+		expect(out).toContain("Rolling keep: 20");
+
+		await runCommand({ ctx: {} as never, db, raw: "keep default" });
+		expect(readContextKeep(db)).toBeUndefined();
+		expect(
+			await runCommand({ ctx: {} as never, db, raw: "settings" }),
+		).toContain("Rolling keep: default (15k)");
+
+		expect(await runCommand({ ctx: {} as never, db, raw: "mode" })).toContain(
+			"Usage",
+		);
+		expect(await runCommand({ ctx: {} as never, db, raw: "keep" })).toContain(
+			"Usage",
+		);
+		const help = await runCommand({ ctx: {} as never, db, raw: "help" });
+		expect(help).toContain("mode compact|rolling");
+		expect(help).toContain("keep <value|default>");
 	});
 	test("chains lists a stored row with its count", async () => {
 		const db = freshDb();

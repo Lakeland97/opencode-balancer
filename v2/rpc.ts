@@ -186,6 +186,13 @@ export const balancerDefinition = {
 			// A model may override it with a limit of its own.
 			output: object({ value: str }, ["value"]),
 		},
+		contextMode: {
+			input: empty,
+			// Whether a conversation at its limit is compacted or rolled to its
+			// newest turns, and how many tokens that rolling window keeps as typed;
+			// empty means the built-in 15k.
+			output: object({ keep: str, mode: str }, ["mode", "keep"]),
+		},
 		inUse: {
 			input: empty,
 			output: object(
@@ -320,7 +327,15 @@ export const balancerDefinition = {
 			input: object({ value: str }, ["value"]),
 			output: result,
 		},
+		setContextKeep: {
+			input: object({ value: str }, ["value"]),
+			output: result,
+		},
 		setContextLimit: {
+			input: object({ value: str }, ["value"]),
+			output: result,
+		},
+		setContextMode: {
 			input: object({ value: str }, ["value"]),
 			output: result,
 		},

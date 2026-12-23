@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 
-import { setLimit, setModelLimit } from "../core/context";
+import { setContextMode, setLimit, setModelLimit } from "../core/context";
 import { migrate } from "../core/schema";
 import {
 	type CompactionEvent,
@@ -10,7 +10,7 @@ import {
 	type SessionTarget,
 	withPublishedWindows,
 } from "../server/compaction";
-import { sessionWindowKey } from "../server/route-memory";
+import { sessionTokens, sessionWindowKey } from "../server/route-memory";
 
 function freshDb() {
 	const db = new Database(":memory:");
@@ -264,6 +264,33 @@ describe("one compaction per breach", () => {
 		// than leaving the conversation with nothing protecting it.
 		await handle(step("s1", { input: 250_000 }));
 		expect(compacted).toEqual(["s1", "s1"]);
+	});
+
+	test("in rolling mode the watcher records the size and never compacts", async () => {
+		const db = freshDb();
+		setContextMode(db, "rolling");
+		const { compacted, logs, handle } = harness(db, TARGET);
+
+		expect(await handle(step("s1", { input: 250_000 }))).toBe(false);
+
+		expect(compacted).toEqual([]);
+		// Routing still sees the conversation's real size while the request
+		// hook is the one that rolls it.
+		expect(sessionTokens(db, "s1")).toBe(250_000);
+		expect(logs).toEqual([]);
+	});
+
+	test("switching back to compact lets the next breach compact again", async () => {
+		const db = freshDb();
+		setContextMode(db, "rolling");
+		const { compacted, handle } = harness(db, TARGET);
+
+		await handle(step("s1", { input: 250_000 }));
+		expect(compacted).toEqual([]);
+
+		setContextMode(db, "compact");
+		expect(await handle(step("s1", { input: 250_000 }))).toBe(true);
+		expect(compacted).toEqual(["s1"]);
 	});
 });
 

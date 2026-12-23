@@ -14,7 +14,12 @@ import {
 } from "solid-js";
 import { copy } from "../copy";
 import { mergeChainGroups, mergeChainRows } from "../core/chain-view";
-import { bufferTokens, cutFor, formatTokens } from "../core/context";
+import {
+	bufferTokens,
+	contextKeepTokens,
+	cutFor,
+	formatTokens,
+} from "../core/context";
 import { credentialDetail, formatAttempt, routeMarkers } from "../core/format";
 import { formatRemaining } from "../core/rebalance";
 import { Balancer } from "../rpc";
@@ -23,6 +28,7 @@ import type {
 	BufferState,
 	Chain,
 	Chains,
+	ContextModeState,
 	ContextState,
 	InUse,
 	InUseEntry,
@@ -107,6 +113,10 @@ export function BalancerPanel(props: {
 		enforce: "always",
 		value: "",
 	});
+	const [contextMode, setContextMode] = createSignal<ContextModeState>({
+		keep: "",
+		mode: "compact",
+	});
 	const [rebalance, setRebalance] = createSignal<RebalanceState>({
 		auto: false,
 		nextAt: 0,
@@ -138,9 +148,10 @@ export function BalancerPanel(props: {
 					client.priority({}),
 					client.inUse({}),
 				]);
-			const [limit, buffer, after, nextLog] = await Promise.all([
+			const [limit, buffer, mode, after, nextLog] = await Promise.all([
 				client.contextLimit({}),
 				client.contextBuffer({}),
+				client.contextMode({}),
 				client.rebalance({}),
 				client.log({}),
 			]);
@@ -154,6 +165,7 @@ export function BalancerPanel(props: {
 			setInUse([...(serving as InUse).entries]);
 			setContextLimit(limit as ContextState);
 			setContextBuffer(buffer as BufferState);
+			setContextMode(mode as ContextModeState);
 			setRebalance(after as RebalanceState);
 			setLog([...(nextLog as { entries: LogEntry[] }).entries]);
 			setLastRefreshed(Date.now());
@@ -266,6 +278,15 @@ export function BalancerPanel(props: {
 		]);
 		if (value === undefined || value === contextBuffer().enforce) return;
 		await run(() => client.setBufferEnforce({ value }));
+	};
+
+	const editMode = async () => {
+		const value = await pick<"compact" | "rolling">(copy.contextMode, [
+			{ title: copy.compact, value: "compact" },
+			{ title: copy.rolling, value: "rolling" },
+		]);
+		if (value === undefined || value === contextMode().mode) return;
+		await run(() => client.setContextMode({ value }));
 	};
 
 	const sortModels = (models: { modelID: string; name: string }[]) =>
@@ -487,6 +508,17 @@ export function BalancerPanel(props: {
 			{
 				activate: () => void editEnforcement(),
 				id: "enforce",
+			},
+			{
+				activate: () => void editMode(),
+				id: "mode",
+			},
+			{
+				activate: () =>
+					void edit(copy.keep, contextMode().keep, (value) =>
+						client.setContextKeep({ value }),
+					),
+				id: "keep",
 			},
 		];
 		for (const row of providerEntries(accounts(), priority())) {
@@ -883,6 +915,20 @@ export function BalancerPanel(props: {
 					contextBuffer().enforce
 				}`}</text>
 			</box>
+			<box id={itemID("mode")}>
+				<text>{`${mark("mode")} ${copy.contextMode}: ${
+					contextMode().mode
+				}`}</text>
+			</box>
+			<box id={itemID("keep")}>
+				<text>{`${mark("keep")} ${copy.keep}: ${
+					contextMode().keep || copy.builtIn
+				}${
+					contextKeepTokens(contextMode().keep) > 0
+						? ` (${formatTokens(contextKeepTokens(contextMode().keep))})`
+						: ""
+				}`}</text>
+			</box>
 			{/*
 			 * Nothing here for errors or for what is being served: the first
 			 * has no place on a panel that otherwise only reports, and the
@@ -1084,6 +1130,8 @@ export function BalancerPanel(props: {
 					contextLimit().value || copy.defaultValue
 				} · ${copy.cut} ${formatTokens(cut()) || "—"} · ${copy.buffer} ${
 					contextBuffer().value || copy.builtIn
+				} · ${copy.contextMode} ${contextMode().mode} · ${copy.keep} ${
+					contextMode().keep || copy.builtIn
 				}`}</text>
 				<Show when={log().length > 0}>
 					<box id={itemID("diag:clear")}>

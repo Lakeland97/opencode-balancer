@@ -1,16 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
-import {
-	effectiveThreshold,
-	readBufferEnforcement,
-	readBufferSpec,
-	readCompactPromptTokens,
-	readLimitSpec,
-	readModelLimitSpec,
-} from "../core/context";
+import { readContextMode } from "../core/context";
 import { loadCatalog } from "./connectors";
 import { balancerTargetsFor, type SessionTarget } from "./hooks";
 import { recordLog } from "./log";
+import { createRollingHook, weighTargets } from "./rolling";
 import {
 	forgetSessionTokens,
 	noteSessionTokens,
@@ -52,9 +46,6 @@ export type CompactionEvent = {
 	data?: { sessionID?: unknown; tokens?: unknown };
 };
 
-/** A row the session has run, and the threshold its shares put it at. */
-type Weighed = { target: SessionTarget; threshold: number };
-
 /**
  * Replace each row's recorded window with what its provider publishes now.
  *
@@ -90,18 +81,6 @@ export function createCompactionController(input: {
 	/** Sessions with a compaction in flight, so one breach compacts once. */
 	const inFlight = new Set<string>();
 
-	const thresholdFor = (target: SessionTarget) =>
-		effectiveThreshold({
-			buffer: readBufferSpec(input.db),
-			bufferEnforcement: readBufferEnforcement(input.db),
-			globalLimit: readLimitSpec(input.db),
-			modelLimit: readModelLimitSpec(input.db, target.familyKey),
-			// The measured summary-instruction size, so a reserve the user made tiny
-			// still leaves the request that compacts this conversation somewhere to go.
-			promptTokens: readCompactPromptTokens(input.db),
-			realContext: target.context,
-		});
-
 	return {
 		/** Feed one event. Returns true when it asked the host to compact. */
 		async handle(event: CompactionEvent): Promise<boolean> {
@@ -135,13 +114,8 @@ export function createCompactionController(input: {
 
 			// Every model the session has run, weighed, smallest first: a
 			// conversation that moves between models has to fit all of them, so
-			// the tightest window is the one that decides. Taking the newest
-			// instead let a wide model's window govern a narrow model's request.
-			const weighed: Weighed[] = targets
-				.map((target) => ({ target, threshold: thresholdFor(target) }))
-				.filter((entry) => entry.threshold > 0)
-				.sort((left, right) => left.threshold - right.threshold);
-			const tightest = weighed[0];
+			// the tightest window is the one that decides.
+			const tightest = weighTargets(input.db, targets)[0];
 			if (!tightest) return false;
 
 			const threshold = tightest.threshold;
@@ -149,6 +123,14 @@ export function createCompactionController(input: {
 			// Routing uses this so a failover never walks into a target whose
 			// window is smaller than the conversation already fills.
 			noteSessionTokens(input.db, sessionID, tokens);
+			if (readContextMode(input.db) === "rolling") {
+				// The context hook cuts the request on its way out; the watcher
+				// only keeps routing's size note current and never asks the host
+				// to compact. A manual compaction the user ran still clears the
+				// guard through its own started/ended events.
+				if (tokens < threshold) inFlight.delete(sessionID);
+				return false;
+			}
 			if (tokens < threshold) {
 				// Comfortably inside the window, which also means a compaction
 				// that was in flight has served its purpose as a guard.
@@ -207,6 +189,18 @@ export async function registerCompaction({
 		return windows;
 	};
 
+	const resolve = async (sessionID: string) => {
+		const targets = balancerTargetsFor(db, sessionID);
+		if (targets.length === 0) return targets;
+		let windows: Map<string, number | undefined>;
+		try {
+			windows = await windowsFor();
+		} catch {
+			return targets;
+		}
+		return withPublishedWindows(targets, windows);
+	};
+
 	const controller = createCompactionController({
 		compact: (sessionID) => ctx.session.compact({ sessionID }),
 		db,
@@ -215,17 +209,28 @@ export async function registerCompaction({
 		// only where the conversation last ran. Reading the window from the live
 		// catalogue keeps a number recorded hours ago — say, the host's 200k
 		// placeholder — from deciding where a conversation is cut today.
-		resolve: async (sessionID) => {
-			const targets = balancerTargetsFor(db, sessionID);
-			if (targets.length === 0) return targets;
-			let windows: Map<string, number | undefined>;
-			try {
-				windows = await windowsFor();
-			} catch {
-				return targets;
-			}
-			return withPublishedWindows(targets, windows);
-		},
+		resolve,
+	});
+
+	// In rolling mode the watcher never compacts: this hook is what makes room,
+	// cutting each primary request to the last kept tokens once it is over the
+	// same threshold the watcher would have compacted at. It is registered
+	// unconditionally and reads the mode per request, so switching modes takes
+	// effect without a reload.
+	const rolling = createRollingHook({ db, recordLog, resolve });
+	await ctx.session.hook("context", async (event) => {
+		try {
+			await rolling(event);
+		} catch (error) {
+			// A balancer fault must not break the user's request; leave the
+			// conversation as the host loaded it and say what went wrong.
+			recordLog(
+				"error",
+				`rolling check failed: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
 	});
 
 	// The catalogue is read per event (via the cached catalog), so the comment

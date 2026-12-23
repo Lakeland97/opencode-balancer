@@ -2,23 +2,31 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 
 import {
+	CONTEXT_KEEP_DEFAULT,
 	compactionReserve,
+	contextKeepTokens,
 	cutFor,
 	DEFAULT_PERCENT,
 	effectiveThreshold,
 	migrateLimits,
 	parseBuffer,
+	parseContextKeep,
 	parseLimit,
 	readBuffer,
 	readBufferEnforcement,
 	readBufferSpec,
 	readCompactPromptTokens,
+	readContextKeep,
+	readContextKeepTokens,
+	readContextMode,
 	readLimit,
 	readLimitSpec,
 	readModelLimit,
 	readModelLimitSpec,
 	setBuffer,
 	setBufferEnforcement,
+	setContextKeep,
+	setContextMode,
 	setLimit,
 	setModelLimit,
 	writeCompactPromptTokens,
@@ -659,6 +667,79 @@ describe("a limit above the window the request lands in", () => {
 		// so the share has the limit itself to measure — 10% of 400k on a model
 		// that holds 1M.
 		expect(cutFor("400", "10%", "always", 1_000_000)).toBe(360_000);
+	});
+});
+
+describe("the context mode and rolling keep", () => {
+	test("the mode reads as compact until rolling is chosen", () => {
+		const db = freshDb();
+		expect(readContextMode(db)).toBe("compact");
+
+		setContextMode(db, "rolling");
+		expect(readContextMode(db)).toBe("rolling");
+
+		setContextMode(db, "compact");
+		expect(readContextMode(db)).toBe("compact");
+
+		// A value no setter would have written reads as the default rather than
+		// as a third mode that decides nothing.
+		db.query(
+			"INSERT INTO settings (key, value) VALUES ('context_mode', 'sometimes') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		).run();
+		expect(readContextMode(db)).toBe("compact");
+	});
+
+	test("the rolling keep is a size in thousands and defaults to 15k", () => {
+		const db = freshDb();
+		expect(CONTEXT_KEEP_DEFAULT).toBe(15_000);
+		expect(readContextKeep(db)).toBeUndefined();
+		expect(readContextKeepTokens(db)).toBe(15_000);
+
+		expect(parseContextKeep("15")).toEqual({
+			ok: true,
+			size: { tokens: 15_000 },
+		});
+		expect(parseContextKeep("15k")).toEqual({
+			ok: true,
+			size: { tokens: 15_000 },
+		});
+		expect(parseContextKeep("0.5")).toEqual({
+			ok: true,
+			size: { tokens: 500 },
+		});
+		expect(parseContextKeep("")).toEqual({ ok: true, size: undefined });
+
+		setContextKeep(db, "20");
+		expect(readContextKeep(db)).toBe("20");
+		expect(readContextKeepTokens(db)).toBe(20_000);
+
+		setContextKeep(db, "");
+		expect(readContextKeep(db)).toBeUndefined();
+		expect(readContextKeepTokens(db)).toBe(15_000);
+	});
+
+	test("a share is refused for the rolling keep, and a bad stored row falls back", () => {
+		for (const bad of ["10%", "lots", "0", "-5", "2m", "20%%"]) {
+			const parsed = parseContextKeep(bad);
+			expect(parsed.ok).toBe(false);
+			if (!parsed.ok) expect(parsed.message).toContain("rolling keep");
+		}
+
+		const db = freshDb();
+		db.query(
+			"INSERT INTO settings (key, value) VALUES ('context_keep', 'lots')",
+		).run();
+		// The text is what the field shows, but it decides nothing.
+		expect(readContextKeep(db)).toBe("lots");
+		expect(readContextKeepTokens(db)).toBe(15_000);
+
+		// The readout confirms `15` means fifteen thousand and stays out of the
+		// way for anything the parser would refuse or leave to the default.
+		expect(contextKeepTokens("15")).toBe(15_000);
+		expect(contextKeepTokens("15k")).toBe(15_000);
+		expect(contextKeepTokens("")).toBe(0);
+		expect(contextKeepTokens("10%")).toBe(0);
+		expect(contextKeepTokens("lots")).toBe(0);
 	});
 });
 

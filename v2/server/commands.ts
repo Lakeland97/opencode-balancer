@@ -12,11 +12,14 @@ import {
 	type UsedAccount,
 } from "../core/accounts";
 import {
+	CONTEXT_KEEP_DEFAULT,
 	cutFor,
 	DEFAULT_PERCENT,
 	formatTokens,
 	readBuffer,
 	readBufferEnforcement,
+	readContextKeep,
+	readContextMode,
 	readLimit,
 } from "../core/context";
 import { credentialNote, formatAttempt, routeMarkers } from "../core/format";
@@ -38,7 +41,9 @@ import {
 	writeBalancing,
 	writeBufferEnforcement,
 	writeContextBuffer,
+	writeContextKeep,
 	writeContextLimit,
+	writeContextMode,
 	writeModelLimit,
 	writeRebalance,
 	writeRebalanceAuto,
@@ -118,6 +123,8 @@ function settingsLines(db: Database) {
 	const limit = readLimit(db);
 	const buffer = readBuffer(db);
 	const enforcement = readBufferEnforcement(db);
+	const mode = readContextMode(db);
+	const keep = readContextKeep(db);
 	const stored = readRebalance(db);
 	const cut = cutFor(limit ?? "", buffer ?? "", enforcement);
 	const auto = getRebalanceAuto(db);
@@ -133,6 +140,10 @@ function settingsLines(db: Database) {
 		}`,
 		`Buffer: ${buffer ?? "built-in"}`,
 		`Enforcement: ${enforcement}`,
+		`Context mode: ${mode}`,
+		`Rolling keep: ${
+			keep ?? `default (${formatTokens(CONTEXT_KEEP_DEFAULT)})`
+		}`,
 		`Rebalance after: ${effective}${storedNote}`,
 		`Cut at ${formatTokens(cut) || "—"}`,
 	];
@@ -299,6 +310,8 @@ export async function runCommand({
 			"  limit <value|default>        Context limit as a size or a share",
 			"  buffer <value|default> [always|necessary]",
 			"  buffer <always|necessary>    Change only when the buffer applies",
+			"  mode compact|rolling         Compact at the limit, or roll the last kept tokens",
+			"  keep <value|default>         Tokens the rolling window keeps (default 15k)",
 			"  rebalance on [length] | off | <length> | default",
 			"  priority                     Credential order, with each one's switches",
 			"  chain <model>                Targets for a row, in the order they are tried",
@@ -423,6 +436,17 @@ export async function runCommand({
 			messages.push(writeBufferEnforcement(db, enforcement).message);
 		}
 		return messages.join("\n");
+	}
+
+	if (action === "mode") {
+		if (args.length !== 1) return "Usage: /balancer mode <compact|rolling>";
+		return writeContextMode(db, args[0]).message;
+	}
+
+	if (action === "keep") {
+		if (args.length !== 1) return "Usage: /balancer keep <value|default>";
+		const value = args[0];
+		return writeContextKeep(db, value === "default" ? "" : value).message;
 	}
 
 	if (action === "rebalance") {

@@ -43,6 +43,16 @@ const bufferKey = "context_buffer";
  */
 const bufferEnforceKey = "context_buffer_enforce";
 /**
+ * Whether a conversation that reaches its limit is compacted (the default) or
+ * rolled: the host is asked for a summary in `compact`; in `rolling` the older
+ * turns are dropped on the way out and only the newest ones are kept.
+ */
+const contextModeKey = "context_mode";
+/** How many tokens the rolling window keeps, as the user typed it. */
+const contextKeepKey = "context_keep";
+/** The rolling keep when the user has not set one. */
+export const CONTEXT_KEEP_DEFAULT = 15_000;
+/**
  * The last size measured for the summary instruction the compaction request
  * carries, in tokens. Written by the request hook when a compaction goes past;
  * absent until one has, when the figure measured from the host's source stands.
@@ -146,6 +156,36 @@ export function parseLimit(value: string) {
 	return parseSizeOrShare(value, "context limit");
 }
 
+/**
+ * The rolling keep as the user typed it: a size in thousands, never a share.
+ *
+ * A share would have to be a share of some window, and the keep belongs to no
+ * single window: one session can move between models. So only a size names it.
+ */
+export function parseContextKeep(
+	value: string,
+):
+	| { ok: true; size: { tokens: number } | undefined }
+	| { ok: false; message: string } {
+	const trimmed = value.trim();
+	if (trimmed === "") return { ok: true, size: undefined };
+
+	const tokens = /^(\d+(?:\.\d+)?)([km])?$/i.exec(trimmed);
+	if (tokens) {
+		const unit = tokens[2]?.toLowerCase() ?? "k";
+		const scale = unit === "m" ? 1_000_000 : 1_000;
+		const count = Math.round(Number(tokens[1]) * scale);
+		if (count > 0 && count <= DECLARED_CONTEXT) {
+			return { ok: true, size: { tokens: count } };
+		}
+	}
+
+	return {
+		message: `"${value}" is not a rolling keep: give a size in thousands, like 15 for 15k.`,
+		ok: false,
+	};
+}
+
 /** A stored value in the form the decision needs; unreadable means unset. */
 function readSpec(db: Database, key: string): SizeOrShare | undefined {
 	const stored = readText(db, key);
@@ -228,6 +268,44 @@ export function setBufferEnforcement(
 	value: BufferEnforcement,
 ): void {
 	writeText(db, bufferEnforceKey, value);
+}
+
+/**
+ * How a conversation that reaches its limit makes room: `compact` asks the host
+ * to summarise it, `rolling` drops the older turns on the way out and keeps the
+ * most recent kept tokens. Compact is the default, so an installation that
+ * predates the choice keeps the behaviour it had.
+ */
+export type ContextMode = "compact" | "rolling";
+
+/** Compact, unless the user chose to roll the window instead. */
+export function readContextMode(db: Database): ContextMode {
+	return readText(db, contextModeKey) === "rolling" ? "rolling" : "compact";
+}
+
+export function setContextMode(db: Database, value: ContextMode): void {
+	writeText(db, contextModeKey, value);
+}
+
+/** The rolling keep as it was typed, or undefined when the default applies. */
+export function readContextKeep(db: Database): string | undefined {
+	return readText(db, contextKeepKey);
+}
+
+/**
+ * The rolling keep in tokens. An unset value is the default, and a stored value
+ * no setter would have accepted falls back to it rather than deciding anything.
+ */
+export function readContextKeepTokens(db: Database): number {
+	const stored = readText(db, contextKeepKey);
+	if (stored === undefined) return CONTEXT_KEEP_DEFAULT;
+	const parsed = parseContextKeep(stored);
+	return parsed.ok && parsed.size ? parsed.size.tokens : CONTEXT_KEEP_DEFAULT;
+}
+
+/** An empty value restores the default. Callers validate before storing. */
+export function setContextKeep(db: Database, value: string): void {
+	writeText(db, contextKeepKey, value);
 }
 
 /**
@@ -556,4 +634,14 @@ export function bufferTokens(value: string): number {
 	return parsed.ok && parsed.size && "tokens" in parsed.size
 		? parsed.size.tokens
 		: 0;
+}
+
+/**
+ * What a rolling keep as typed works out to in tokens, for the readout that
+ * confirms `15` means fifteen thousand. Empty, unreadable or a share reports 0;
+ * the decision itself falls back to the built-in 15k for anything unset.
+ */
+export function contextKeepTokens(value: string): number {
+	const parsed = parseContextKeep(value);
+	return parsed.ok && parsed.size ? parsed.size.tokens : 0;
 }

@@ -8,7 +8,13 @@ import {
 	readLimitedReason,
 	readLimitedUntil,
 } from "../core/accounts";
-import { readBuffer, readBufferEnforcement, readLimit } from "../core/context";
+import {
+	readBuffer,
+	readBufferEnforcement,
+	readContextKeep,
+	readContextMode,
+	readLimit,
+} from "../core/context";
 import { getAssumeWindows, getBalancingEnabled } from "../core/priority";
 import { getRebalanceAuto, readRebalance } from "../core/rebalance";
 import { Balancer } from "../rpc";
@@ -21,7 +27,9 @@ import {
 	writeBalancing,
 	writeBufferEnforcement,
 	writeContextBuffer,
+	writeContextKeep,
 	writeContextLimit,
+	writeContextMode,
 	writeModelLimit,
 	writeRebalance,
 	writeRebalanceAuto,
@@ -134,6 +142,14 @@ export async function registerBalancerRpc({
 		}),
 
 		contextLimit: async () => ({ value: readLimit(db) ?? "" }),
+
+		// The context mode and the size the rolling window keeps, as typed; empty
+		// means the built-in 15k. The panel shows the keep even while the mode is
+		// compact so turning rolling on says what it will keep.
+		contextMode: async () => ({
+			keep: readContextKeep(db) ?? "",
+			mode: readContextMode(db),
+		}),
 
 		// Which rows are being served right now, and by what. Read from the same
 		// notes the chain rows use, so the panel and this answer cannot disagree;
@@ -300,9 +316,19 @@ export async function registerBalancerRpc({
 			return writeContextBuffer(db, value);
 		},
 
+		setContextKeep: async (input) => {
+			const { value } = input as { value: string };
+			return writeContextKeep(db, value);
+		},
+
 		setContextLimit: async (input) => {
 			const { value } = input as { value: string };
 			return writeContextLimit(db, value);
+		},
+
+		setContextMode: async (input) => {
+			const { value } = input as { value: string };
+			return writeContextMode(db, value);
 		},
 
 		setEnabled: async (input) => {

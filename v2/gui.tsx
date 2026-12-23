@@ -23,6 +23,7 @@ import { copy } from "./copy";
 import { mergeChainGroups, mergeChainRows } from "./core/chain-view";
 import {
 	bufferTokens,
+	contextKeepTokens,
 	cutFor,
 	formatTokens,
 	MAX_PERCENT,
@@ -40,6 +41,7 @@ import type {
 	BufferState,
 	Chain,
 	Chains,
+	ContextModeState,
 	ContextState,
 	InUse,
 	InUseEntry,
@@ -122,6 +124,13 @@ export default Plugin.define({
 		const [buffer, setBuffer] = createSignal("");
 		const [bufferDraft, setBufferDraft] = createSignal("");
 		const [bufferEnforce, setBufferEnforce] = createSignal("always");
+		// How a conversation at its limit makes room: compact asks the host to
+		// summarise it; rolling drops the oldest turns on the way out and keeps
+		// the newest ones. The keep is how many tokens of the tail survive, as
+		// typed; empty means the built-in 15k.
+		const [contextMode, setContextMode] = createSignal("compact");
+		const [contextKeep, setContextKeep] = createSignal("");
+		const [contextKeepDraft, setContextKeepDraft] = createSignal("");
 		// How long a row holds its balance before it checks the head of the
 		// order again, as typed: `90m`, `5h`. Empty means the built-in window.
 		// The toggle above the field says whether the clock runs at all; the
@@ -216,6 +225,7 @@ export default Plugin.define({
 					order,
 					settings,
 					room,
+					modeState,
 					rebalance,
 					log,
 					serving,
@@ -226,6 +236,7 @@ export default Plugin.define({
 					rpc.priority({}),
 					rpc.contextLimit({}),
 					rpc.contextBuffer({}),
+					rpc.contextMode({}),
 					rpc.rebalance({}),
 					rpc.log({}),
 					rpc.inUse({}),
@@ -248,6 +259,10 @@ export default Plugin.define({
 						? "necessary"
 						: "always",
 				);
+				const mode = modeState as ContextModeState;
+				setContextMode(mode.mode === "rolling" ? "rolling" : "compact");
+				setContextKeep(mode.keep);
+				setContextKeepDraft(mode.keep);
 				setRebalance((rebalance as RebalanceState).value);
 				setRebalanceAuto((rebalance as RebalanceState).auto);
 				setRebalanceDraft((rebalance as RebalanceState).value);
@@ -357,6 +372,11 @@ export default Plugin.define({
 		const commitBuffer = () => {
 			if (bufferDraft() === buffer()) return;
 			void run(() => rpc().setContextBuffer({ value: bufferDraft() }));
+		};
+
+		const commitKeep = () => {
+			if (contextKeepDraft() === contextKeep()) return;
+			void run(() => rpc().setContextKeep({ value: contextKeepDraft() }));
 		};
 
 		const commitRebalance = () => {
@@ -844,7 +864,7 @@ export default Plugin.define({
 					<div style={row}>
 						<span
 							style={{ opacity: 0.7 }}
-							title="The limit the balancer compacts a conversation at, and what that works out to after the buffer comes off — the number at the end of the line. A size in thousands — 200 is two hundred thousand — or a share of the 1M window every balancer model declares, like 20%. Empty keeps the built-in 20%. A model can override it with a limit of its own."
+							title="The limit the balancer acts on a conversation at — compacting it in compact mode, rolling it in rolling mode — and what that works out to after the buffer comes off: the number at the end of the line. A size in thousands — 200 is two hundred thousand — or a share of the 1M window every balancer model declares, like 20%. Empty keeps the built-in 20%. A model can override it with a limit of its own."
 						>
 							{ctx.t("contextLimit")}
 						</span>
@@ -952,6 +972,63 @@ export default Plugin.define({
 								<span style={selectArrow}>▾</span>
 							</span>
 						</span>
+					</div>
+
+					<div style={row}>
+						{/* How the limit is met: a summary from the host, or a rolling
+						    window that drops the oldest turns on the way out. */}
+						<span
+							style={{ opacity: 0.7 }}
+							title="what happens when a conversation reaches the limit above. compact asks the host to summarise it; rolling drops everything before the newest turns that fit the keep below on the way out, leaving the stored history alone. Step sizes fall back to the keep and the window rolls forward again as the conversation grows."
+						>
+							{ctx.t("contextMode")}
+						</span>
+						<span style={selectWrap}>
+							<select
+								onChange={(event) =>
+									void run(() =>
+										rpc().setContextMode({
+											value: event.currentTarget.value,
+										}),
+									)
+								}
+								style={{ ...select, width: "7.5em" }}
+								title="compact summarises at the limit; rolling keeps only the newest kept tokens"
+								value={contextMode()}
+							>
+								<option value="compact">{ctx.t("compact")}</option>
+								<option value="rolling">{ctx.t("rolling")}</option>
+							</select>
+							<span style={selectArrow}>▾</span>
+						</span>
+						{/* The tail rolling keeps: what survives the cut. */}
+						<span
+							style={{ opacity: 0.7 }}
+							title="how many tokens of the newest turns rolling keeps when it cuts: a size in thousands — 15 is fifteen thousand — or with a k suffix. Empty keeps the built-in 15k. A share is refused: the keep belongs to no single window."
+						>
+							{ctx.t("keep")}
+						</span>
+						<input
+							onBlur={commitKeep}
+							onInput={(event) =>
+								setContextKeepDraft(event.currentTarget.value)
+							}
+							onKeyDown={(event) => {
+								if (event.key === "Enter") event.currentTarget.blur();
+							}}
+							placeholder="15"
+							style={{ width: "4.5em" }}
+							title="the rolling keep in thousands — 15 is fifteen thousand — or with a k suffix; empty restores the default 15k"
+							value={contextKeepDraft()}
+						/>
+						<Show when={contextKeepTokens(contextKeepDraft()) > 0}>
+							<span
+								style={{ opacity: 0.6 }}
+								title="what the rolling keep works out to"
+							>
+								{formatTokens(contextKeepTokens(contextKeepDraft()))}
+							</span>
+						</Show>
 					</div>
 
 					<div style={divider} />

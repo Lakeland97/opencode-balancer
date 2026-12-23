@@ -1,13 +1,19 @@
 import type { Database } from "bun:sqlite";
 import {
+	CONTEXT_KEEP_DEFAULT,
 	DEFAULT_PERCENT,
 	formatTokens,
 	parseBuffer,
+	parseContextKeep,
 	parseLimit,
 	readBuffer,
+	readContextKeep,
+	readContextKeepTokens,
 	type SizeOrShare,
 	setBuffer,
 	setBufferEnforcement,
+	setContextKeep,
+	setContextMode,
 	setLimit,
 	setModelLimit,
 } from "../core/context";
@@ -121,6 +127,57 @@ export function writeContextBuffer(db: Database, value: string): WriteResult {
 			stored === undefined
 				? "the compaction buffer follows the built-in rule again."
 				: `the compaction buffer is ${stored}.`,
+		ok: true,
+	};
+}
+
+/**
+ * Whether a conversation at its limit is compacted or rolled to its newest
+ * turns. The choice decides what the watcher does at a breach, so switching it
+ * is a configuration write like any other.
+ */
+export function writeContextMode(db: Database, value: string): WriteResult {
+	if (value !== "compact" && value !== "rolling") {
+		return {
+			message: `"${value}" is not a context mode: give "compact" or "rolling".`,
+			ok: false,
+		};
+	}
+	setContextMode(db, value);
+	recordLog("config", `context mode ${value}`);
+	return {
+		message:
+			value === "rolling"
+				? "Context mode is rolling: a conversation at its limit drops to its newest turns."
+				: "Context mode is compact: a conversation at its limit is summarised.",
+		ok: true,
+	};
+}
+
+/**
+ * The rolling keep: how many tokens of the newest turns survive when the window
+ * rolls. A size in thousands, kept as typed; empty restores the 15k default.
+ */
+export function writeContextKeep(db: Database, value: string): WriteResult {
+	const parsed = parseContextKeep(value);
+	if (!parsed.ok) return { message: parsed.message, ok: false };
+	setContextKeep(db, value);
+	const stored = readContextKeep(db);
+	if (stored === undefined) {
+		const size = formatTokens(CONTEXT_KEEP_DEFAULT);
+		recordLog(
+			"config",
+			`the rolling keep follows the default (${size} tokens) again`,
+		);
+		return {
+			message: `The rolling keep is back to the default (${size} tokens).`,
+			ok: true,
+		};
+	}
+	const size = formatTokens(readContextKeepTokens(db));
+	recordLog("config", `the rolling keep is ${size} tokens`);
+	return {
+		message: `The rolling keep is ${size} tokens.`,
 		ok: true,
 	};
 }
