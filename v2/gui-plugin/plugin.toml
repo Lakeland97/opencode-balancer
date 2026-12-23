@@ -1,0 +1,8 @@
+id = "balancer"
+name = "Balancer"
+version = "1.0.0"
+contract = "1.23"
+description = "Manage Balancer accounts, model chains, context limits and provider order from a side panel."
+entry = "init.js"
+capabilities = ["server-rpc"]
+license = "MIT"

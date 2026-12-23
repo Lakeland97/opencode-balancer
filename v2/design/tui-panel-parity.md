@@ -4,6 +4,11 @@ Status: implemented; implementation plan at [v2/plans/2026-11-16-tui-parity.md](
 Date: 2026-11-16
 Related: [model chains](model-chains.md), [follow-on ledger](../plans/2026-11-14-model-chains.md)
 
+> Historical note (2026-12-24): the Desktop renderer moved from `v2/gui.tsx` (Vite `.cjs` bundle)
+> to the Psychoscript plugin in `v2/gui-plugin/` after OpenCode 2.6.7 retired legacy GUI bundles.
+> References to `gui.tsx` and `build:gui` below describe the implementation at the time of writing
+> and remain as design history; the capability contract with the TUI is unchanged.
+
 ## Why
 
 The balancer now has three surfaces with unequal reach. Desktop renders the full

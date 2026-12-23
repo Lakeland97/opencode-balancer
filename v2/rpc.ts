@@ -274,6 +274,8 @@ export const balancerDefinition = {
 							{
 								/** The credential's own name within the provider. */
 								alias: str,
+								/** Whether this provider may borrow windows from identical models elsewhere. */
+								assumeWindows: bool,
 								enabled: bool,
 								freeOnly: bool,
 								/** The provider's display name. */
@@ -284,6 +286,7 @@ export const balancerDefinition = {
 							[
 								"providerID",
 								"alias",
+								"assumeWindows",
 								"position",
 								"enabled",
 								"freeOnly",

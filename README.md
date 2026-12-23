@@ -371,14 +371,10 @@ npx --yes bun test        # unit tests: account store, selection, failover marki
 
 ## Desktop and terminal panels
 
-OpenCode Desktop 2.2+ loads the `./gui-experimental` part automatically, giving a Balancer side
+OpenCode Desktop 2.6+ loads the `./gui-experimental` part automatically, giving a Balancer side
 panel with a balancing toggle, the accounts OpenCode holds, a chain editor per model, and the
-provider order. The bundle is build output, and
-upstream's `.gitignore` excludes `dist`, so build it once after cloning:
-
-```sh
-npx --yes bun run build:gui    # vite build → v2/dist/gui-experimental.cjs
-```
+provider order. The panel is a Psychoscript plugin in `v2/gui-plugin/`: `plugin.toml` declares the
+manifest and `init.js` is the entry, loaded from source with no build step:
 
 Open it from the command palette (**Open Balancer**), the **Balancer** pill in the titlebar, the
 **Balancer** tab in the side region, the side region's **+** menu, or by running `/balancer gui`.
