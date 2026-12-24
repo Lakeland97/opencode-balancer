@@ -95,6 +95,33 @@ export function chooseRouteForRequest(
 		: walkCredentialOrder(db, ordered, exclude, false, minContext);
 }
 
+/**
+ * The route one credential would serve for one row, whether or not it is
+ * parked or switched off.
+ *
+ * Used by the limited-credential probe to ask the provider with the same model
+ * and endpoint routing would use. It takes the same target a request takes:
+ * a free-only credential is pointed at the provider's free spelling, and a
+ * model the provider refused is skipped.
+ */
+export function routeForAccount(
+	db: Database,
+	family: ModelFamily,
+	account: Account,
+): ChosenRoute | undefined {
+	const routes = (
+		family.stored ? resolveChain(db, family) : sortRoutes(family.targets, db)
+	).filter(
+		(route) =>
+			route.providerID === account.providerID && route.available !== false,
+	);
+	for (const route of routes) {
+		const chosen = targetFor(db, route, account);
+		if (chosen) return chosen;
+	}
+	return undefined;
+}
+
 /** The route to send for one credential, or undefined if free-only blocks it. */
 function targetFor(
 	db: Database,

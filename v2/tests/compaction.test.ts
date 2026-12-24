@@ -280,17 +280,33 @@ describe("one compaction per breach", () => {
 		expect(logs).toEqual([]);
 	});
 
-	test("switching back to compact lets the next breach compact again", async () => {
+	test("in trim mode the watcher records the size and never compacts", async () => {
 		const db = freshDb();
-		setContextMode(db, "rolling");
-		const { compacted, handle } = harness(db, TARGET);
+		setContextMode(db, "trim");
+		const { compacted, logs, handle } = harness(db, TARGET);
 
-		await handle(step("s1", { input: 250_000 }));
+		expect(await handle(step("s1", { input: 250_000 }))).toBe(false);
+
 		expect(compacted).toEqual([]);
+		// Trim is handled on the way out like rolling; routing still sees the
+		// conversation's real size.
+		expect(sessionTokens(db, "s1")).toBe(250_000);
+		expect(logs).toEqual([]);
+	});
 
-		setContextMode(db, "compact");
-		expect(await handle(step("s1", { input: 250_000 }))).toBe(true);
-		expect(compacted).toEqual(["s1"]);
+	test("switching back to compact lets the next breach compact again", async () => {
+		for (const mode of ["rolling", "trim"] as const) {
+			const db = freshDb();
+			setContextMode(db, mode);
+			const { compacted, handle } = harness(db, TARGET);
+
+			await handle(step("s1", { input: 250_000 }));
+			expect(compacted).toEqual([]);
+
+			setContextMode(db, "compact");
+			expect(await handle(step("s1", { input: 250_000 }))).toBe(true);
+			expect(compacted).toEqual(["s1"]);
+		}
 	});
 });
 

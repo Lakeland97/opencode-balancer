@@ -21,6 +21,9 @@ import {
 	readContextKeep,
 	readContextMode,
 	readLimit,
+	readUnknownWindowMode,
+	readUnknownWindowSize,
+	readUnknownWindowTokens,
 } from "../core/context";
 import { credentialNote, formatAttempt, routeMarkers } from "../core/format";
 import { matchModel } from "../core/models";
@@ -34,6 +37,7 @@ import {
 } from "../core/rebalance";
 import type { Account } from "../core/types";
 import { findRow, listChainRows } from "./chain-actions";
+import { writeCheckEvery, writeCheckEveryAuto } from "./check-every";
 import { invalidateCatalog } from "./connectors";
 import { syncAccounts } from "./import-credentials";
 import { clearLog, readLog } from "./log";
@@ -45,8 +49,8 @@ import {
 	writeContextLimit,
 	writeContextMode,
 	writeModelLimit,
-	writeRebalance,
-	writeRebalanceAuto,
+	writeUnknownWindowMode,
+	writeUnknownWindowSize,
 } from "./settings";
 import {
 	writeChainAdd,
@@ -124,7 +128,10 @@ function settingsLines(db: Database) {
 	const buffer = readBuffer(db);
 	const enforcement = readBufferEnforcement(db);
 	const mode = readContextMode(db);
-	const keep = readContextKeep(db);
+	const keep = mode === "rolling" ? readContextKeep(db) : undefined;
+	const unknownMode = readUnknownWindowMode(db);
+	const unknownSize = readUnknownWindowSize(db);
+	const unknownTokens = readUnknownWindowTokens(db);
 	const stored = readRebalance(db);
 	const cut = cutFor(limit ?? "", buffer ?? "", enforcement);
 	const auto = getRebalanceAuto(db);
@@ -133,6 +140,24 @@ function settingsLines(db: Database) {
 	// while the switch is off loses a value the panel still shows; printing it
 	// again when it is exactly what is running adds nothing.
 	const storedNote = stored && stored !== effective ? `  stored ${stored}` : "";
+	const unknownModeLabel =
+		unknownMode === "manual"
+			? copy.unknownWindowManual
+			: copy.unknownWindowBorrow;
+	const unknownSizeLine =
+		unknownMode !== "manual"
+			? []
+			: [
+					`Manual size: ${
+						unknownSize === undefined
+							? "unset"
+							: `${unknownSize}${
+									unknownTokens === undefined
+										? ""
+										: ` (${formatTokens(unknownTokens)})`
+								}`
+					}`,
+				];
 	return [
 		`Automatic balancing: ${getBalancingEnabled(db) ? "on" : "off"}`,
 		`Context limit: ${
@@ -141,10 +166,16 @@ function settingsLines(db: Database) {
 		`Buffer: ${buffer ?? "built-in"}`,
 		`Enforcement: ${enforcement}`,
 		`Context mode: ${mode}`,
-		`Rolling keep: ${
-			keep ?? `default (${formatTokens(CONTEXT_KEEP_DEFAULT)})`
-		}`,
-		`Rebalance after: ${effective}${storedNote}`,
+		...(mode === "rolling"
+			? [
+					`Rolling keep: ${
+						keep ?? `default (${formatTokens(CONTEXT_KEEP_DEFAULT)})`
+					}`,
+				]
+			: []),
+		`Unpublished window: ${unknownModeLabel}`,
+		...unknownSizeLine,
+		`Check every: ${effective}${storedNote}`,
 		`Cut at ${formatTokens(cut) || "—"}`,
 	];
 }
@@ -310,9 +341,11 @@ export async function runCommand({
 			"  limit <value|default>        Context limit as a size or a share",
 			"  buffer <value|default> [always|necessary]",
 			"  buffer <always|necessary>    Change only when the buffer applies",
-			"  mode compact|rolling         Compact at the limit, or roll the last kept tokens",
-			"  keep <value|default>         Tokens the rolling window keeps (default 15k)",
-			"  rebalance on [length] | off | <length> | default",
+			"  mode compact|rolling|trim    Compact at the limit, roll the last kept tokens, or trim the oldest turns to the limit",
+			"  keep <value|default>         Rolling-only: tokens the rolling window keeps (default 15k)",
+			"  unknown auto|manual|<value>|default",
+			"                               When a provider does not publish a window: auto borrows the smallest published from an identical model elsewhere; manual uses one size",
+			"  check on [length] | off | <length> | default",
 			"  priority                     Credential order, with each one's switches",
 			"  chain <model>                Targets for a row, in the order they are tried",
 			"  chain <model> add <provider> <model>",
@@ -439,7 +472,8 @@ export async function runCommand({
 	}
 
 	if (action === "mode") {
-		if (args.length !== 1) return "Usage: /balancer mode <compact|rolling>";
+		if (args.length !== 1)
+			return "Usage: /balancer mode <compact|rolling|trim>";
 		return writeContextMode(db, args[0]).message;
 	}
 
@@ -449,26 +483,64 @@ export async function runCommand({
 		return writeContextKeep(db, value === "default" ? "" : value).message;
 	}
 
-	if (action === "rebalance") {
+	if (action === "unknown") {
+		if (args.length !== 1) {
+			return [
+				"Usage: /balancer unknown auto|manual|<value>|default",
+				"  auto     borrow the smallest published window from an identically named model on another provider",
+				"  manual   use one manual token size for models whose provider does not publish a window",
+				"  <value>  set that manual size (for example 200 or 200k) and use manual mode",
+				"  default  clear the manual size and return to auto",
+			].join("\n");
+		}
+		const value = args[0];
+		if (value === "auto" || value === "manual") {
+			return writeUnknownWindowMode(db, value).message;
+		}
+		if (value === "default") {
+			const messages: string[] = [];
+			if (readUnknownWindowSize(db) !== undefined) {
+				messages.push(writeUnknownWindowSize(db, "").message);
+			}
+			if (readUnknownWindowMode(db) !== "auto") {
+				messages.push(writeUnknownWindowMode(db, "auto").message);
+			}
+			return messages.length > 0
+				? messages.join("\n")
+				: "Unpublished windows already borrow the smallest published window (auto).";
+		}
+		// A bare value is the manual size; switching to manual when it was auto
+		// makes the value take effect immediately instead of being stored unseen.
+		const size = writeUnknownWindowSize(db, value);
+		if (!size.ok) return size.message;
+		if (readUnknownWindowMode(db) !== "manual") {
+			return writeUnknownWindowMode(db, "manual").message;
+		}
+		return size.message;
+	}
+
+	// `check` is the visible verb; `rebalance` stays accepted so an older
+	// command palette entry or script keeps working.
+	if (action === "check" || action === "rebalance") {
 		const [first, ...rest] = args;
 		const usage =
-			"Usage: /balancer rebalance on [length] | off | <length> | default";
+			"Usage: /balancer check on [length] | off | <length> | default";
 		if (!first) return usage;
 		if (first === "off") {
 			if (rest.length > 0) return usage;
-			return writeRebalanceAuto(db, false).message;
+			return writeCheckEveryAuto(db, false).message;
 		}
 		if (first === "on") {
 			if (rest.length > 0) {
 				if (rest.length > 1) return usage;
-				return writeRebalance(db, rest[0]).message;
+				return writeCheckEvery(db, rest[0]).message;
 			}
-			return writeRebalanceAuto(db, true).message;
+			return writeCheckEveryAuto(db, true).message;
 		}
 		if (rest.length > 0) return usage;
-		// `default` clears the stored length; any other word is a length the
+		// `default` clears the stored interval; any other word is a length the
 		// duration grammar either accepts or refuses with its own message.
-		return writeRebalance(db, first === "default" ? "" : first).message;
+		return writeCheckEvery(db, first === "default" ? "" : first).message;
 	}
 
 	if (action === "create") {

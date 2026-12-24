@@ -29,11 +29,13 @@ export type Listed = { accounts: Account[] };
 export type Reply = { ok: boolean; message: string };
 export type ContextState = { value: string };
 export type BufferState = { enforce: string; value: string };
-/** The context mode (`compact` or `rolling`) and the rolling keep as typed. */
+/** The context mode (`compact`, `rolling` or `trim`) and the rolling keep as typed. */
 export type ContextModeState = { keep: string; mode: string };
+/** The global unknown-window mode (`auto` or `manual`) and manual size as typed. */
+export type UnknownWindowState = { mode: string; value: string };
 export type RebalanceState = {
 	auto: boolean;
-	/** When the client's balance next lapses, in ms; 0 when nothing is counting down. */
+	/** When the next check of limited credentials is due, in ms; 0 when nothing is counting down. */
 	nextAt: number;
 	value: string;
 };
@@ -45,7 +47,7 @@ export type Target = {
 	providerID: string;
 	/** The window this target reports, or 0 when it reports none. */
 	context: number;
-	/** Where that window came from: published, declared, assumed, or unknown. */
+	/** Where that window came from: published, declared, assumed, manual, or unknown. */
 	contextSource: string;
 	/** The connector the window was borrowed from, when it was assumed. */
 	assumedFrom: string;
@@ -101,8 +103,6 @@ export type Provider = {
 	alias: string;
 	enabled: boolean;
 	freeOnly: boolean;
-	/** Whether this provider may borrow windows from identical models elsewhere. */
-	assumeWindows: boolean;
 	/** The provider's display name. */
 	name: string;
 	position: number;

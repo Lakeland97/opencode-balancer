@@ -6,9 +6,10 @@ import {
 	parseBuffer,
 	parseContextKeep,
 	parseLimit,
+	parseUnknownWindow,
 	readBuffer,
 	readContextKeep,
-	readContextKeepTokens,
+	readUnknownWindowTokens,
 	type SizeOrShare,
 	setBuffer,
 	setBufferEnforcement,
@@ -16,19 +17,24 @@ import {
 	setContextMode,
 	setLimit,
 	setModelLimit,
+	setUnknownWindowMode,
+	setUnknownWindowSize,
+	type UnknownWindowMode,
 } from "../core/context";
-import { setAssumeWindows, setBalancingEnabled } from "../core/priority";
-import {
-	formatDuration,
-	parseDuration,
-	readRebalance,
-	rebalanceAfterMs,
-	setRebalance,
-	setRebalanceAuto,
-} from "../core/rebalance";
+import { setBalancingEnabled } from "../core/priority";
 import { invalidateCatalog } from "./connectors";
 import { forgetRoutingMemory } from "./hooks";
 import { recordLog } from "./log";
+
+// The `check every` writes live in check-every.ts so their validation message,
+// log line and routing-memory reset have one source. These aliases keep the
+// older names importable from the settings module while sharing that one body.
+export {
+	writeCheckEvery,
+	writeCheckEvery as writeRebalance,
+	writeCheckEveryAuto,
+	writeCheckEveryAuto as writeRebalanceAuto,
+} from "./check-every";
 
 /** The answer every setting write gives: a sentence for the user, or a refusal. */
 export type WriteResult = { ok: boolean; message: string };
@@ -49,26 +55,79 @@ function describeLimit(size: SizeOrShare, window: string): string {
  * log line and one routing-memory reset, whichever front end asked.
  */
 /**
- * Whether a connector may borrow a window from an identical model elsewhere.
+ * Whether unknown windows borrow a published one from an identically named model
+ * elsewhere, or use one manual size for all of them.
  *
- * The catalogue is invalidated because the borrowed number is part of a route,
+ * The catalogue is invalidated because the resolved window is part of a route,
  * and the panel would otherwise keep showing the old answer for its whole TTL.
  */
-export function writeAssumeWindows(
+export function writeUnknownWindowMode(
 	db: Database,
-	providerID: string,
-	enabled: boolean,
+	mode: string,
 ): WriteResult {
-	setAssumeWindows(db, providerID, enabled);
+	if (mode !== "auto" && mode !== "manual") {
+		return {
+			message: `"${mode}" is not a setting for unpublished windows: give "auto" (borrow smallest published) or "manual" (use one manual size).`,
+			ok: false,
+		};
+	}
+	setUnknownWindowMode(db, mode as UnknownWindowMode);
 	invalidateCatalog();
+	if (mode === "auto") {
+		recordLog(
+			"config",
+			"unpublished windows borrow the smallest published window from an identically named model on another provider",
+		);
+		return {
+			message:
+				"Unpublished windows borrow the smallest published window from an identically named model on another provider.",
+			ok: true,
+		};
+	}
+	const tokens = readUnknownWindowTokens(db);
+	if (tokens === undefined) {
+		recordLog("config", "unpublished windows use one manual size");
+		return {
+			message:
+				"Unpublished windows use one manual size; no size is stored yet.",
+			ok: true,
+		};
+	}
+	const size = formatTokens(tokens);
+	recordLog("config", `unpublished windows use the manual size (${size})`);
+	return {
+		message: `Unpublished windows use the manual size (${size}).`,
+		ok: true,
+	};
+}
+
+/**
+ * The one manual size applied to every unknown window: a size only, kept as
+ * typed; empty clears it and leaves unknown windows unresolved in manual mode.
+ */
+export function writeUnknownWindowSize(
+	db: Database,
+	value: string,
+): WriteResult {
+	const parsed = parseUnknownWindow(value);
+	if (!parsed.ok) return { message: parsed.message, ok: false };
+	setUnknownWindowSize(db, value);
+	invalidateCatalog();
+	const tokens = readUnknownWindowTokens(db);
+	if (tokens === undefined) {
+		recordLog("config", "the manual size for unpublished windows is unset");
+		return {
+			message: "The manual size for unpublished windows is unset.",
+			ok: true,
+		};
+	}
+	const size = formatTokens(tokens);
 	recordLog(
 		"config",
-		`${providerID} ${enabled ? "may borrow" : "will not borrow"} windows from identical models elsewhere`,
+		`the manual size for unpublished windows is ${size} tokens`,
 	);
 	return {
-		message: enabled
-			? `${providerID} now borrows the window of an identically named model when it publishes none.`
-			: `${providerID} keeps its window unknown unless it publishes one.`,
+		message: `The manual size for unpublished windows is ${size} tokens.`,
 		ok: true,
 	};
 }
@@ -132,24 +191,36 @@ export function writeContextBuffer(db: Database, value: string): WriteResult {
 }
 
 /**
- * Whether a conversation at its limit is compacted or rolled to its newest
- * turns. The choice decides what the watcher does at a breach, so switching it
- * is a configuration write like any other.
+ * Whether a conversation at its limit is compacted, rolled or trimmed. The
+ * choice decides what the watcher and the context hook do at a breach, so
+ * switching it is a configuration write like any other.
  */
 export function writeContextMode(db: Database, value: string): WriteResult {
-	if (value !== "compact" && value !== "rolling") {
+	if (value !== "compact" && value !== "rolling" && value !== "trim") {
 		return {
-			message: `"${value}" is not a context mode: give "compact" or "rolling".`,
+			message: `"${value}" is not a context mode: give "compact", "rolling" or "trim".`,
 			ok: false,
 		};
 	}
 	setContextMode(db, value);
 	recordLog("config", `context mode ${value}`);
+	if (value === "rolling") {
+		return {
+			message:
+				"Context mode is rolling: a conversation at its limit drops to its newest turns.",
+			ok: true,
+		};
+	}
+	if (value === "trim") {
+		return {
+			message:
+				"Context mode is trim: a conversation at its limit drops its oldest turns just enough to stay at the limit.",
+			ok: true,
+		};
+	}
 	return {
 		message:
-			value === "rolling"
-				? "Context mode is rolling: a conversation at its limit drops to its newest turns."
-				: "Context mode is compact: a conversation at its limit is summarised.",
+			"Context mode is compact: a conversation at its limit is summarised.",
 		ok: true,
 	};
 }
@@ -174,10 +245,14 @@ export function writeContextKeep(db: Database, value: string): WriteResult {
 			ok: true,
 		};
 	}
-	const size = formatTokens(readContextKeepTokens(db));
-	recordLog("config", `the rolling keep is ${size} tokens`);
+	const where = parsed.size
+		? "tokens" in parsed.size
+			? `${formatTokens(parsed.size.tokens)} tokens`
+			: describeLimit(parsed.size, "the context limit")
+		: "";
+	recordLog("config", `the rolling keep is ${where}`);
 	return {
-		message: `The rolling keep is ${size} tokens.`,
+		message: `The rolling keep is ${where}.`,
 		ok: true,
 	};
 }
@@ -217,75 +292,6 @@ export function writeModelLimit(
 		message: where
 			? `${key} compacts at ${where}.`
 			: `${key} follows the global limit again.`,
-		ok: true,
-	};
-}
-
-export function writeRebalance(db: Database, value: string): WriteResult {
-	const parsed = parseDuration(value);
-	if (!parsed.ok) return { message: parsed.error, ok: false };
-	setRebalance(db, value);
-	// The field is authoritative over the switch in both directions: a length of
-	// zero is the window being turned off, and any positive length is it being
-	// turned back on. Otherwise the same field would mean two things depending on
-	// which way it was last typed, and a length typed while the switch read
-	// "off" would do nothing visible.
-	const shut = parsed.ms !== undefined && parsed.ms <= 0;
-	setRebalanceAuto(db, !shut);
-	// A new length is a new balance: the old clock would make the first check
-	// happen at a moment nobody chose.
-	forgetRoutingMemory(db);
-	const ms = rebalanceAfterMs(db);
-	recordLog(
-		"config",
-		ms > 0
-			? `rebalance after ${formatDuration(ms)}`
-			: "rebalance window off; a row never re-checks the head on its own",
-	);
-	return {
-		message:
-			ms > 0
-				? `A row checks the head of the order again after ${formatDuration(ms)}.`
-				: "A row no longer re-checks the head of the order on its own; only a change to the order moves it.",
-		ok: true,
-	};
-}
-
-export function writeRebalanceAuto(
-	db: Database,
-	enabled: boolean,
-): WriteResult {
-	if (!enabled) {
-		setRebalanceAuto(db, false);
-		forgetRoutingMemory(db);
-		recordLog(
-			"config",
-			"rebalance window off; a row never re-checks the head on its own",
-		);
-		return {
-			message:
-				"A row no longer re-checks the head of the order on its own; only a change to the order moves it.",
-			ok: true,
-		};
-	}
-	// Switching it on has to mean something: a stored zero would leave the toggle
-	// on and the window still shut, so that length is cleared and the built-in
-	// one comes back. Any other length is the user's and stays.
-	const stored = readRebalance(db);
-	const storedWindow = stored === undefined ? undefined : parseDuration(stored);
-	if (
-		storedWindow?.ok &&
-		storedWindow.ms !== undefined &&
-		storedWindow.ms <= 0
-	) {
-		setRebalance(db, "");
-	}
-	setRebalanceAuto(db, true);
-	forgetRoutingMemory(db);
-	const ms = rebalanceAfterMs(db);
-	recordLog("config", `rebalance after ${formatDuration(ms)}`);
-	return {
-		message: `A row checks the head of the order again after ${formatDuration(ms)}.`,
 		ok: true,
 	};
 }

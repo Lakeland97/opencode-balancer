@@ -7,8 +7,10 @@ import {
 	setContextMode,
 	setLimit,
 } from "../core/context";
+import type { ActiveContextMessage } from "../core/rolling";
 import {
 	estimateMessageTokens,
+	estimateOverheadTokens,
 	estimateRequestTokens,
 	rollMessages,
 } from "../core/rolling";
@@ -16,7 +18,7 @@ import { migrate } from "../core/schema";
 import { registerCompaction } from "../server/compaction";
 import { invalidateCatalog } from "../server/connectors";
 import type { SessionTarget } from "../server/hooks";
-import { readLog } from "../server/log";
+import { clearLog, readLog } from "../server/log";
 import { createRollingHook, weighTargets } from "../server/rolling";
 import { noteSessionRow } from "../server/route-memory";
 
@@ -229,6 +231,15 @@ describe("the host's token estimate", () => {
 			},
 		});
 		expect(total).toBe(308);
+		expect(
+			estimateOverheadTokens({
+				messages: [message("user", 100, "u"), message("assistant", 100, "a")],
+				system: [{ text: big(100), type: "text" }],
+				tools: {
+					read: { description: "read a file", input: { type: "object" } },
+				},
+			}),
+		).toBe(108);
 	});
 
 	test("a request with no tools or system measures its messages alone", () => {
@@ -258,10 +269,11 @@ describe("cutting the conversation to a rolling window", () => {
 		expect(fitted?.messages[0]).toBe(messages[2]);
 	});
 
-	test("snaps forward to the next user message when the cut lands mid-turn", () => {
-		// Walking back from the newest message, the last two (a2 and u3) fit in
-		// the keep but u2 would push it over. The cut lands inside u2's turn, on
-		// a2, so it moves forward to u3 and keeps that turn alone.
+	test("keeps the crossing turn whole rather than dropping the previous exchange", () => {
+		// Walking back from the newest message, the last two (u3 and a2) fit in
+		// the keep but u2 would push it over. The raw cut lands inside u2's turn;
+		// snapping forward to u3 would discard the whole previous turn and leave
+		// only the new question, so the crossing turn is kept whole.
 		const messages = [
 			message("user", 1_000, "u1"),
 			message("assistant", 1_000, "a1"),
@@ -272,9 +284,35 @@ describe("cutting the conversation to a rolling window", () => {
 
 		const fitted = rollMessages(messages, 2_500);
 
-		expect(fitted?.dropped).toBe(4);
-		expect(fitted?.messages).toEqual([messages[4]]);
-		expect(fitted?.keptTokens).toBe(1_000);
+		expect(fitted?.dropped).toBe(2);
+		expect(fitted?.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+		]);
+		expect(fitted?.keptTokens).toBe(3_000);
+	});
+
+	test("retains a large previous turn when a new user message follows it", () => {
+		// A single assistant/tool turn can exceed the keep by itself; the next
+		// user message must not collapse the request to just that question.
+		const messages = [
+			message("user", 1_000, "u1"),
+			message("assistant", 1_000, "a1"),
+			message("user", 1_000, "u2"),
+			message("assistant", 9_000, "a2"),
+			message("user", 1_000, "u3"),
+		];
+
+		const fitted = rollMessages(messages, 5_000);
+
+		expect(fitted?.dropped).toBe(2);
+		expect(fitted?.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+		]);
+		expect(fitted?.keptTokens).toBe(11_000);
 	});
 
 	test("keeps the newest turn whole when it alone overflows the keep", () => {
@@ -341,6 +379,28 @@ describe("cutting the conversation to a rolling window", () => {
 			"t2",
 		]);
 		expect(fitted?.messages[0]?.role).toBe("user");
+	});
+
+	test("drops an oversized first turn when later turns exist", () => {
+		// The crossing turn is the very first one, so keeping it whole would mean
+		// dropping nothing; fall back to the next later user turn.
+		const messages = [
+			message("user", 5_000, "u1"),
+			message("assistant", 100, "a1"),
+			message("user", 100, "u2"),
+			message("assistant", 100, "a2"),
+			message("user", 100, "u3"),
+		];
+
+		const fitted = rollMessages(messages, 500);
+
+		expect(fitted?.dropped).toBe(2);
+		expect(fitted?.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+		]);
+		expect(fitted?.keptTokens).toBe(300);
 	});
 
 	test("a user message that carries only tool results is not a turn boundary", () => {
@@ -425,12 +485,28 @@ function rollingDb(limit = "0.2", keep = "0.1") {
 	return db;
 }
 
-function hookFor(db: Database, targets: SessionTarget[] = [TARGET]) {
+/** The same small setup in trim mode: the limit is the whole message budget. */
+function trimDb(limit = "0.2") {
+	const db = freshDb();
+	setContextMode(db, "trim");
+	setLimit(db, limit);
+	setBufferEnforcement(db, "necessary");
+	return db;
+}
+
+function hookFor(
+	db: Database,
+	targets: SessionTarget[] = [TARGET],
+	sessionContext?: (
+		sessionID: string,
+	) => Promise<readonly ActiveContextMessage[] | undefined>,
+) {
 	const logs: string[] = [];
 	const hook = createRollingHook({
 		db,
 		recordLog: (kind, text) => logs.push(`${kind}: ${text}`),
 		resolve: () => targets,
+		...(sessionContext ? { sessionContext } : {}),
 	});
 	return { hook, logs };
 }
@@ -483,7 +559,96 @@ describe("the rolling context hook", () => {
 		expect(logs).toEqual([]);
 	});
 
-	test("drops the head to the last kept tokens at a user boundary", async () => {
+	test("uses OpenCode's measured prompt plus only the messages added since it", async () => {
+		// The previous assistant step measured 180 tokens (including output and
+		// reasoning), and one 30-token user message arrived after it. Counting the
+		// event's own messages would see only 80 tokens, under the 200 limit.
+		const db = rollingDb("0.2", "0.05");
+		const measured = [
+			{
+				id: "a1",
+				model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+				tokens: {
+					cache: { read: 50, write: 10 },
+					input: 80,
+					output: 20,
+					reasoning: 20,
+				},
+				type: "assistant",
+			},
+		];
+		const { hook, logs } = hookFor(db, [TARGET], async () => measured);
+		const messages = [
+			sized("user", 50, "u1"),
+			{ content: [], id: "a1", role: "assistant" },
+			sized("user", 30, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u3"]);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("reached 210 of 200");
+	});
+
+	test("uses the newest measured assistant and ignores stale measurements", async () => {
+		const db = rollingDb("0.2", "0.05");
+		const measured = [
+			{
+				id: "old",
+				model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+				tokens: {
+					cache: { read: 9_000, write: 0 },
+					input: 0,
+					output: 0,
+					reasoning: 0,
+				},
+				type: "assistant",
+			},
+			{
+				id: "a1",
+				model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+				tokens: {
+					cache: { read: 50, write: 10 },
+					input: 80,
+					output: 20,
+					reasoning: 20,
+				},
+				type: "assistant",
+			},
+		];
+		const { hook, logs } = hookFor(db, [TARGET], async () => measured);
+		const messages = [
+			sized("user", 50, "u1"),
+			{ content: [], id: "a1", role: "assistant" },
+			sized("user", 30, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(logs[0]).toContain("reached 210 of 200");
+	});
+
+	test("falls back to counting the request when OpenCode has no measured step", async () => {
+		const db = rollingDb();
+		const { hook, logs } = hookFor(db, [TARGET], async () => [
+			{ id: "u1", text: "hello", type: "user" },
+		]);
+		const messages = [
+			sized("user", 80, "u1"),
+			sized("assistant", 80, "a1"),
+			sized("user", 80, "u2"),
+			sized("assistant", 80, "a2"),
+			sized("user", 80, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2", "u3"]);
+		expect(logs[0]).toContain("reached 400 of 200");
+	});
+
+	test("drops the head at the crossing turn rather than leaving only the newest question", async () => {
 		const db = rollingDb();
 		const { hook, logs } = hookFor(db);
 		const messages = [
@@ -496,11 +661,52 @@ describe("the rolling context hook", () => {
 		const event = contextEvent(messages);
 
 		expect(await hook(event)).toBe(true);
-		expect(event.messages.map((entry) => entry.id)).toEqual(["u3"]);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2", "u3"]);
 		expect(logs).toHaveLength(1);
 		expect(logs[0]).toContain("compact:");
-		expect(logs[0]).toContain("rolling dropped 4 older messages");
+		expect(logs[0]).toContain("rolling dropped 2 older messages");
+		expect(logs[0]).toContain("keeping 240");
+	});
+
+	test("a share keep is measured against the effective context limit", async () => {
+		// A 200-token limit with a 10% keep: the keep is 20 tokens of that limit,
+		// not 10% of the target's 1000-token window (100) or 10% of the declared
+		// 1M. With the window-derived keep, the prior exchange would fit and stay.
+		const db = rollingDb("0.2", "10%");
+		const narrow: SessionTarget = { ...TARGET, context: 1_000 };
+		const { hook, logs } = hookFor(db, [narrow]);
+		const messages = [
+			sized("user", 80, "u1"),
+			sized("assistant", 20, "a1"),
+			sized("user", 80, "u2"),
+			sized("assistant", 20, "a2"),
+			sized("user", 80, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u3"]);
+		expect(logs).toHaveLength(1);
 		expect(logs[0]).toContain("keeping 80");
+	});
+
+	test("a 50% keep uses the configured 350k limit, not the declared 1M window", async () => {
+		// Limit 0.35k = 350 tokens; 50% keep = 175 tokens, not 50% of 1M.
+		const db = rollingDb("0.35", "50%");
+		const { hook, logs } = hookFor(db);
+		const messages = [
+			sized("user", 100, "u1"),
+			sized("assistant", 100, "a1"),
+			sized("user", 50, "u2"),
+			sized("assistant", 50, "a2"),
+			sized("user", 50, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2", "u3"]);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("keeping 150");
 	});
 
 	test("keeps the newest turn whole when it alone overflows the keep", async () => {
@@ -549,7 +755,12 @@ describe("the rolling context hook", () => {
 
 		const together = contextEvent(messages);
 		expect(await hookFor(db, [roomy, narrow]).hook(together)).toBe(true);
-		expect(together.messages.map((entry) => entry.id)).toEqual(["u3", "a3"]);
+		expect(together.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+			"a3",
+		]);
 
 		const alone = contextEvent(messages);
 		expect(await hookFor(db, [roomy]).hook(alone)).toBe(false);
@@ -625,6 +836,242 @@ describe("the rolling context hook", () => {
 	});
 });
 
+describe("the trim context hook", () => {
+	test("leaves a request under the limit untouched in trim mode", async () => {
+		const db = trimDb();
+		const { hook, logs } = hookFor(db);
+		const messages = [sized("user", 50, "u1"), sized("assistant", 50, "a1")];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(messages);
+		expect(logs).toEqual([]);
+	});
+
+	test("trim keeps the full threshold instead of shrinking to the rolling keep", async () => {
+		const messages = [
+			sized("user", 80, "u1"),
+			sized("assistant", 80, "a1"),
+			sized("user", 80, "u2"),
+			sized("assistant", 80, "a2"),
+			sized("user", 80, "u3"),
+			sized("assistant", 80, "a3"),
+		];
+		// 480 tokens over a 400-token limit: trim keeps everything that fits
+		// (320), while rolling down to a 50-token keep keeps only the newest turn.
+		const trim = trimDb("0.4");
+		const trimHook = hookFor(trim);
+		const trimEvent = contextEvent(messages);
+		expect(await trimHook.hook(trimEvent)).toBe(true);
+		expect(trimEvent.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+			"a3",
+		]);
+		expect(trimHook.logs[0]).toContain("reached 480 of 400 tokens");
+		expect(trimHook.logs[0]).toContain(
+			"trim dropped 2 older messages, keeping 320",
+		);
+
+		const rolling = rollingDb("0.4", "0.05");
+		const rollingHook = hookFor(rolling);
+		const rollingEvent = contextEvent(messages);
+		expect(await rollingHook.hook(rollingEvent)).toBe(true);
+		expect(rollingEvent.messages.map((entry) => entry.id)).toEqual([
+			"u3",
+			"a3",
+		]);
+		expect(trimEvent.messages.length).toBeGreaterThan(
+			rollingEvent.messages.length,
+		);
+	});
+
+	test("trim subtracts system and tools overhead from the message budget", async () => {
+		const db = trimDb("0.3");
+		const { hook, logs } = hookFor(db);
+		const messages = [
+			sized("user", 30, "u1"),
+			sized("assistant", 30, "a1"),
+			sized("user", 30, "u2"),
+			sized("assistant", 30, "a2"),
+			sized("user", 30, "u3"),
+			sized("assistant", 30, "a3"),
+		];
+		const event = {
+			...contextEvent(messages),
+			// System 150 plus one tool of 4 + 96 + 16 = 116 characters (29) = 179.
+			system: [{ text: big(150), type: "text" }],
+			tools: {
+				read: {
+					description: "x".repeat(96),
+					input: { type: "object" },
+				},
+			},
+		};
+		expect(estimateOverheadTokens(event)).toBe(179);
+		expect(estimateRequestTokens(event)).toBe(359);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+			"a3",
+		]);
+		expect(logs[0]).toContain("reached 359 of 300 tokens");
+		expect(logs[0]).toContain("trim dropped 2 older messages, keeping 120");
+	});
+
+	test("leaves the request untouched when overhead leaves no message budget", async () => {
+		const db = trimDb("0.1");
+		const { hook, logs } = hookFor(db);
+		const messages = [
+			sized("user", 20, "u1"),
+			sized("assistant", 20, "a1"),
+			sized("user", 20, "u2"),
+		];
+		const event = {
+			...contextEvent(messages),
+			system: [{ text: big(100), type: "text" }],
+		};
+
+		expect(estimateOverheadTokens(event)).toBe(100);
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(messages);
+		expect(logs).toEqual([]);
+	});
+
+	test("leaves a request with no safe cut untouched in trim mode", async () => {
+		const db = trimDb();
+		const { hook, logs } = hookFor(db);
+		const messages = [sized("assistant", 150, "a1"), sized("tool", 150, "t1")];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(messages);
+		expect(logs).toEqual([]);
+	});
+
+	test("keeps whole turns, tool calls and the newest turn in trim mode", async () => {
+		const db = trimDb();
+		const { hook, logs } = hookFor(db);
+		const messages = [
+			sized("user", 100, "u1"),
+			sized("assistant", 100, "a1"),
+			sized("user", 50, "u2"),
+			{
+				content: [
+					{ id: "t1", input: { path: "big" }, name: "read", type: "tool-call" },
+				],
+				id: "a2",
+				role: "assistant",
+			},
+			{
+				content: [
+					{
+						id: "t1",
+						name: "read",
+						result: { type: "text", value: big(500) },
+						type: "tool-result",
+					},
+				],
+				id: "r1",
+				role: "tool",
+			},
+		];
+		const original = messages.map((entry) => entry.id);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2", "r1"]);
+		expect(event.messages[0]?.role).toBe("user");
+		expect(event.messages[2]?.role).toBe("tool");
+		// The stored conversation is untouched; only the request on its way out
+		// carries the cut.
+		expect(messages.map((entry) => entry.id)).toEqual(original);
+		expect(messages).toHaveLength(5);
+		expect(logs[0]).toContain("trim dropped 2 older messages");
+	});
+
+	test("keeps the crossing turn whole instead of cutting it to fit exactly", async () => {
+		const db = trimDb("0.15");
+		const { hook, logs } = hookFor(db);
+		const messages = [
+			sized("user", 50, "u1"),
+			sized("assistant", 50, "a1"),
+			sized("user", 50, "u2"),
+			sized("assistant", 50, "a2"),
+			sized("user", 50, "u3"),
+			sized("assistant", 50, "a3"),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+			"a3",
+		]);
+		expect(logs[0]).toContain("trim dropped 2 older messages, keeping 200");
+	});
+
+	test("trim uses OpenCode's measured context trigger like rolling", async () => {
+		const db = trimDb();
+		const measured = [
+			{
+				id: "a1",
+				model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+				tokens: {
+					cache: { read: 50, write: 10 },
+					input: 80,
+					output: 20,
+					reasoning: 20,
+				},
+				type: "assistant",
+			},
+		];
+		const { hook, logs } = hookFor(db, [TARGET], async () => measured);
+		const messages = [
+			sized("user", 110, "u1"),
+			{ content: [], id: "a1", role: "assistant" },
+			sized("user", 110, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		// Raw estimate is 220; the measured prompt is 180 + the 110 added since.
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u3"]);
+		expect(logs[0]).toContain("reached 290 of 200 tokens");
+	});
+
+	test("trim trusts a measured prompt under the limit over the raw estimate", async () => {
+		const db = trimDb();
+		const measured = [
+			{
+				id: "a1",
+				model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+				tokens: { input: 50 },
+				type: "assistant",
+			},
+		];
+		const { hook, logs } = hookFor(db, [TARGET], async () => measured);
+		const messages = [
+			sized("user", 160, "u1"),
+			{ content: [], id: "a1", role: "assistant" },
+			sized("user", 60, "u3"),
+		];
+		const event = contextEvent(messages);
+
+		// Raw estimate is 220 over the 200-token limit, but the measured prompt
+		// is 50 + 60 = 110: the measured trigger is the one that decides.
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(messages);
+		expect(logs).toEqual([]);
+	});
+});
+
 describe("the registered context hook", () => {
 	test("registerCompaction installs a context hook that rolls a routed session", async () => {
 		const db = rollingDb();
@@ -673,9 +1120,65 @@ describe("the registered context hook", () => {
 		const event = contextEvent(messages);
 		await hooks.context(event);
 
-		expect(event.messages).toHaveLength(1);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2", "u3"]);
 		expect(readLog().some((entry) => entry.text.includes("rolling"))).toBe(
 			true,
+		);
+		expect(compacted).toBe(0);
+	});
+
+	test("registerCompaction installs a context hook that trims without compacting", async () => {
+		clearLog();
+		const db = trimDb();
+		noteSessionRow(db, "s1", {
+			context: 1_000_000,
+			familyKey: "deepseek-v4.1-flash",
+			providerID: "p1",
+		});
+		invalidateCatalog();
+		const hooks: Record<string, (event: Record<string, unknown>) => unknown> =
+			{};
+		let compacted = 0;
+		const ctx = {
+			event: {
+				subscribe: async function* () {
+					// The watcher's stream ends immediately; this case is about
+					// the hook the plugin installs beside it.
+				},
+			},
+			model: { list: async () => ({ data: [] }) },
+			provider: { list: async () => ({ data: [] }) },
+			session: {
+				compact: async () => {
+					compacted += 1;
+				},
+				hook: async (
+					name: string,
+					callback: (event: Record<string, unknown>) => unknown,
+				) => {
+					hooks[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		} as never;
+
+		await registerCompaction({ ctx, db });
+
+		expect(typeof hooks.context).toBe("function");
+		const messages = [
+			sized("user", 80, "u1"),
+			sized("assistant", 80, "a1"),
+			sized("user", 80, "u2"),
+			sized("assistant", 80, "a2"),
+			sized("user", 80, "u3"),
+		];
+		const event = contextEvent(messages);
+		await hooks.context(event);
+
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2", "u3"]);
+		expect(readLog().some((entry) => entry.text.includes("trim"))).toBe(true);
+		expect(readLog().some((entry) => entry.text.includes("rolling"))).toBe(
+			false,
 		);
 		expect(compacted).toBe(0);
 	});

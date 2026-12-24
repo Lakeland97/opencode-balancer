@@ -8,6 +8,9 @@ import {
 	readContextMode,
 	readLimit,
 	readModelLimit,
+	readUnknownWindowMode,
+	readUnknownWindowSize,
+	readUnknownWindowTokens,
 } from "../core/context";
 import { getBalancingEnabled } from "../core/priority";
 import { getRebalanceAuto, readRebalance } from "../core/rebalance";
@@ -16,6 +19,8 @@ import { clearLog, readLog } from "../server/log";
 import {
 	writeBalancing,
 	writeBufferEnforcement,
+	writeCheckEvery,
+	writeCheckEveryAuto,
 	writeContextBuffer,
 	writeContextKeep,
 	writeContextLimit,
@@ -23,6 +28,8 @@ import {
 	writeModelLimit,
 	writeRebalance,
 	writeRebalanceAuto,
+	writeUnknownWindowMode,
+	writeUnknownWindowSize,
 } from "../server/settings";
 
 function freshDb() {
@@ -56,15 +63,51 @@ describe("setting writes", () => {
 		expect(readBufferEnforcement(db)).toBe("necessary");
 		expect(writeBufferEnforcement(db, "sometimes").ok).toBe(false);
 	});
-	test("a rebalance length sets the switch, zero shuts it", () => {
+	test("a check-every length sets the switch, zero shuts it, and logs the new wording", () => {
 		const db = freshDb();
-		writeRebalance(db, "90m");
+		expect(writeCheckEvery(db, "90m")).toEqual({
+			message: "Limited credentials are checked every 90m.",
+			ok: true,
+		});
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "check every 90m",
+		});
 		expect(readRebalance(db)).toBe("90m");
 		expect(getRebalanceAuto(db)).toBe(true);
-		writeRebalance(db, "0");
+		// The old name is a compatibility alias for the same write, never a
+		// second implementation with older wording.
+		expect(writeRebalance(db, "90m")).toEqual({
+			message: "Limited credentials are checked every 90m.",
+			ok: true,
+		});
+		expect(writeRebalance(db, "0")).toEqual({
+			message: "Limited credentials are no longer checked on a timer.",
+			ok: true,
+		});
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "check every off",
+		});
 		expect(getRebalanceAuto(db)).toBe(false);
-		writeRebalanceAuto(db, true);
+		expect(writeCheckEveryAuto(db, true)).toEqual({
+			message: "Limited credentials are checked every 5h.",
+			ok: true,
+		});
 		expect(readRebalance(db)).toBe("");
+		expect(getRebalanceAuto(db)).toBe(true);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "check every 5h",
+		});
+		expect(writeRebalanceAuto(db, false)).toEqual({
+			message: "Limited credentials are no longer checked on a timer.",
+			ok: true,
+		});
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "check every off",
+		});
 	});
 	test("a model limit is stored against its row", () => {
 		const db = freshDb();
@@ -89,6 +132,17 @@ describe("setting writes", () => {
 			text: "context mode rolling",
 		});
 
+		expect(writeContextMode(db, "trim")).toEqual({
+			message:
+				"Context mode is trim: a conversation at its limit drops its oldest turns just enough to stay at the limit.",
+			ok: true,
+		});
+		expect(readContextMode(db)).toBe("trim");
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "context mode trim",
+		});
+
 		expect(writeContextMode(db, "compact")).toEqual({
 			message:
 				"Context mode is compact: a conversation at its limit is summarised.",
@@ -97,7 +151,11 @@ describe("setting writes", () => {
 		expect(readContextMode(db)).toBe("compact");
 
 		const before = readLog().length;
-		expect(writeContextMode(db, "sometimes").ok).toBe(false);
+		expect(writeContextMode(db, "sometimes")).toEqual({
+			message:
+				'"sometimes" is not a context mode: give "compact", "rolling" or "trim".',
+			ok: false,
+		});
 		expect(readContextMode(db)).toBe("compact");
 		expect(readLog()).toHaveLength(before);
 	});
@@ -114,8 +172,29 @@ describe("setting writes", () => {
 			text: "the rolling keep is 20k tokens",
 		});
 
-		expect(writeContextKeep(db, "10%").ok).toBe(false);
-		expect(readContextKeep(db)).toBe("20");
+		expect(writeContextKeep(db, "10%")).toEqual({
+			message: "The rolling keep is 10% of the context limit.",
+			ok: true,
+		});
+		expect(readContextKeep(db)).toBe("10%");
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "the rolling keep is 10% of the context limit",
+		});
+		writeContextLimit(db, "350");
+		writeBufferEnforcement(db, "necessary");
+		expect(readContextKeepTokens(db)).toBe(35_000);
+		expect(readContextKeepTokens(db, 200_000)).toBe(20_000);
+		expect(writeContextKeep(db, "50%")).toEqual({
+			message: "The rolling keep is 50% of the context limit.",
+			ok: true,
+		});
+		expect(readContextKeepTokens(db)).toBe(175_000);
+
+		const before = readLog().length;
+		expect(writeContextKeep(db, "10%%").ok).toBe(false);
+		expect(readContextKeep(db)).toBe("50%");
+		expect(readLog()).toHaveLength(before);
 
 		expect(writeContextKeep(db, "")).toEqual({
 			message: "The rolling keep is back to the default (15k tokens).",
@@ -123,5 +202,58 @@ describe("setting writes", () => {
 		});
 		expect(readContextKeep(db)).toBeUndefined();
 		expect(readContextKeepTokens(db)).toBe(15_000);
+	});
+	test("the unknown-window mode writes and refuses anything else", () => {
+		const db = freshDb();
+		expect(writeUnknownWindowMode(db, "auto")).toEqual({
+			message:
+				"Unpublished windows borrow the smallest published window from an identically named model on another provider.",
+			ok: true,
+		});
+		expect(readUnknownWindowMode(db)).toBe("auto");
+		expect(writeUnknownWindowMode(db, "manual")).toEqual({
+			message:
+				"Unpublished windows use one manual size; no size is stored yet.",
+			ok: true,
+		});
+		expect(readUnknownWindowMode(db)).toBe("manual");
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "unpublished windows use one manual size",
+		});
+
+		const before = readLog().length;
+		expect(writeUnknownWindowMode(db, "sometimes").ok).toBe(false);
+		expect(readUnknownWindowMode(db)).toBe("manual");
+		expect(readLog()).toHaveLength(before);
+	});
+	test("the manual unknown window writes a size, reports tokens, and clears", () => {
+		const db = freshDb();
+		expect(writeUnknownWindowSize(db, "200")).toEqual({
+			message: "The manual size for unpublished windows is 200k tokens.",
+			ok: true,
+		});
+		expect(readUnknownWindowSize(db)).toBe("200");
+		expect(readUnknownWindowTokens(db)).toBe(200_000);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "the manual size for unpublished windows is 200k tokens",
+		});
+		expect(writeUnknownWindowMode(db, "manual")).toEqual({
+			message: "Unpublished windows use the manual size (200k).",
+			ok: true,
+		});
+
+		const before = readLog().length;
+		expect(writeUnknownWindowSize(db, "10%").ok).toBe(false);
+		expect(readUnknownWindowSize(db)).toBe("200");
+		expect(readLog()).toHaveLength(before);
+
+		expect(writeUnknownWindowSize(db, "")).toEqual({
+			message: "The manual size for unpublished windows is unset.",
+			ok: true,
+		});
+		expect(readUnknownWindowSize(db)).toBeUndefined();
+		expect(readUnknownWindowTokens(db)).toBeUndefined();
 	});
 });

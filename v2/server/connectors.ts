@@ -2,9 +2,13 @@ import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import { listAccounts } from "../core/accounts";
 import { listStoredChains } from "../core/chains";
-import { DECLARED_CONTEXT } from "../core/context";
+import {
+	DECLARED_CONTEXT,
+	readUnknownWindowMode,
+	readUnknownWindowTokens,
+} from "../core/context";
 import { isFreeModel, modelFamily, normalizeModel } from "../core/models";
-import { getAssumeWindows, providerOrder } from "../core/priority";
+import { providerOrder } from "../core/priority";
 import {
 	cachedRemoteModels,
 	type RemoteModel,
@@ -182,7 +186,12 @@ function labelSuffix(pkg: string) {
 }
 
 /** Where a route's window came from; absent means the same as `unknown`. */
-export type ContextSource = "published" | "declared" | "assumed" | "unknown";
+export type ContextSource =
+	| "published"
+	| "declared"
+	| "assumed"
+	| "manual"
+	| "unknown";
 
 /** The wire format a model speaks when it answers on Anthropic's route only. */
 const ANTHROPIC_PACKAGE = "@opencode/ai/providers/anthropic-compatible";
@@ -220,8 +229,21 @@ function wirePackage(providerPackage: string, endpoints?: readonly string[]) {
  * says it can hold.
  */
 function applyAssumedWindows(db: Database, families: readonly ModelFamily[]) {
+	const mode = readUnknownWindowMode(db);
+	const manualTokens =
+		mode === "manual" ? readUnknownWindowTokens(db) : undefined;
 	for (const family of families) {
 		const routes = [...new Set([...family.routes, ...family.targets])];
+		if (mode === "manual") {
+			if (manualTokens === undefined || manualTokens <= 0) continue;
+			for (const route of routes) {
+				if (route.contextSource !== "unknown") continue;
+				route.context = manualTokens;
+				route.contextSource = "manual";
+				route.assumedFrom = "";
+			}
+			continue;
+		}
 		const published = routes.filter(
 			(route) =>
 				route.contextSource === "published" &&
@@ -233,7 +255,6 @@ function applyAssumedWindows(db: Database, families: readonly ModelFamily[]) {
 		for (const route of routes) {
 			if (route.contextSource !== "unknown") continue;
 			if (isFreeID(route.modelID)) continue;
-			if (!getAssumeWindows(db, route.providerID)) continue;
 			const wanted = normalizeModel(route.modelID);
 			const matches = published.filter(
 				(entry) =>

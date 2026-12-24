@@ -135,7 +135,7 @@ describe("command read parity", () => {
 		expect(out).toContain("Buffer: 20");
 		expect(out).toContain("at 180k");
 	});
-	test("mode and keep commands write the rolling settings and show in settings", async () => {
+	test("mode and keep commands write the context settings and show in settings", async () => {
 		const db = freshDb();
 		const mode = await runCommand({
 			ctx: {} as never,
@@ -145,22 +145,54 @@ describe("command read parity", () => {
 		expect(mode).toContain("rolling");
 		expect(readContextMode(db)).toBe("rolling");
 
+		const trim = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "mode trim",
+		});
+		expect(trim).toContain("Context mode is trim");
+		expect(readContextMode(db)).toBe("trim");
+
 		const refused = await runCommand({
 			ctx: {} as never,
 			db,
 			raw: "mode sometimes",
 		});
 		expect(refused).toContain("compact");
-		expect(readContextMode(db)).toBe("rolling");
+		expect(refused).toContain("rolling");
+		expect(refused).toContain("trim");
+		expect(readContextMode(db)).toBe("trim");
 
 		const keep = await runCommand({ ctx: {} as never, db, raw: "keep 20" });
 		expect(keep).toContain("20k");
 		expect(readContextKeep(db)).toBe("20");
 
+		// The keep command stays available in trim mode to set the value, but
+		// the summary shows it only while rolling is the active mode.
+		const trimOut = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(trimOut).toContain("Context mode: trim");
+		expect(trimOut).not.toContain("Rolling keep");
+
+		await runCommand({ ctx: {} as never, db, raw: "mode rolling" });
 		const out = await runCommand({ ctx: {} as never, db, raw: "settings" });
 		expect(out).toContain("Context mode: rolling");
 		expect(out).toContain("Rolling keep: 20");
 
+		await runCommand({ ctx: {} as never, db, raw: "mode compact" });
+		const compactOut = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(compactOut).toContain("Context mode: compact");
+		expect(compactOut).not.toContain("Rolling keep");
+		expect(readContextKeep(db)).toBe("20");
+
+		await runCommand({ ctx: {} as never, db, raw: "mode rolling" });
 		await runCommand({ ctx: {} as never, db, raw: "keep default" });
 		expect(readContextKeep(db)).toBeUndefined();
 		expect(
@@ -168,14 +200,85 @@ describe("command read parity", () => {
 		).toContain("Rolling keep: default (15k)");
 
 		expect(await runCommand({ ctx: {} as never, db, raw: "mode" })).toContain(
-			"Usage",
+			"Usage: /balancer mode <compact|rolling|trim>",
 		);
 		expect(await runCommand({ ctx: {} as never, db, raw: "keep" })).toContain(
 			"Usage",
 		);
 		const help = await runCommand({ ctx: {} as never, db, raw: "help" });
-		expect(help).toContain("mode compact|rolling");
+		expect(help).toContain("mode compact|rolling|trim");
 		expect(help).toContain("keep <value|default>");
+		expect(help.toLowerCase()).toContain("rolling-only");
+	});
+	test("diag shows the context mode and hides the rolling keep outside rolling", async () => {
+		const db = freshDb();
+		await runCommand({ ctx: {} as never, db, raw: "keep 20" });
+		await runCommand({ ctx: {} as never, db, raw: "mode trim" });
+		const diagTrim = await runCommand({ ctx: {} as never, db, raw: "diag" });
+		expect(diagTrim).toContain("Context mode: trim");
+		expect(diagTrim).not.toContain("Rolling keep");
+		expect(readContextKeep(db)).toBe("20");
+
+		await runCommand({ ctx: {} as never, db, raw: "mode rolling" });
+		const diagRolling = await runCommand({ ctx: {} as never, db, raw: "diag" });
+		expect(diagRolling).toContain("Context mode: rolling");
+		expect(diagRolling).toContain("Rolling keep: 20");
+	});
+	test("unknown command explains unpublished windows and hides manual size in auto", async () => {
+		const db = freshDb();
+		const help = await runCommand({ ctx: {} as never, db, raw: "help" });
+		expect(help).toContain("unknown auto|manual|<value>|default");
+		expect(help).toContain("does not publish");
+		expect(help).toContain("smallest published");
+		expect(help).toContain("manual");
+
+		const usage = await runCommand({ ctx: {} as never, db, raw: "unknown" });
+		expect(usage).toContain("Usage: /balancer unknown");
+		expect(usage).toContain("does not publish");
+
+		const auto = await runCommand({ ctx: {} as never, db, raw: "settings" });
+		expect(auto).toContain("Unpublished window: borrow smallest published");
+		expect(auto).not.toContain("Manual size");
+
+		const manual = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown 200",
+		});
+		expect(manual).toContain("Unpublished windows use the manual size (200k)");
+		const manualOut = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(manualOut).toContain("Unpublished window: use one manual size");
+		expect(manualOut).toContain("Manual size: 200 (200k)");
+
+		// Switching back to auto keeps the stored size for RPC/UI round trips,
+		// but the summary no longer offers it as an active setting.
+		await runCommand({ ctx: {} as never, db, raw: "unknown auto" });
+		const back = await runCommand({ ctx: {} as never, db, raw: "settings" });
+		expect(back).toContain("Unpublished window: borrow smallest published");
+		expect(back).not.toContain("Manual size");
+
+		await runCommand({ ctx: {} as never, db, raw: "unknown manual" });
+		const again = await runCommand({ ctx: {} as never, db, raw: "settings" });
+		expect(again).toContain("Unpublished window: use one manual size");
+		expect(again).toContain("Manual size: 200 (200k)");
+
+		const reset = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown default",
+		});
+		expect(reset).toContain("unset");
+		const cleared = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(cleared).toContain("Unpublished window: borrow smallest published");
+		expect(cleared).not.toContain("Manual size");
 	});
 	test("chains lists a stored row with its count", async () => {
 		const db = freshDb();
@@ -237,16 +340,18 @@ describe("command write parity", () => {
 		expect(readBuffer(db)).toBe("20");
 		expect(readBufferEnforcement(db)).toBe("necessary");
 	});
-	test("rebalance off with a length is refused", async () => {
+	test("check off with a length is refused, and the old rebalance verb still works", async () => {
 		const db = freshDb();
 		const before = getRebalanceAuto(db);
-		const out = await runCommand({
-			ctx: {} as never,
-			db,
-			raw: "rebalance off 90m",
-		});
-		expect(out).toContain("Usage:");
-		expect(getRebalanceAuto(db)).toBe(before);
+		for (const verb of ["check", "rebalance"]) {
+			const out = await runCommand({
+				ctx: {} as never,
+				db,
+				raw: `${verb} off 90m`,
+			});
+			expect(out).toContain("Usage:");
+			expect(getRebalanceAuto(db)).toBe(before);
+		}
 	});
 	test("a model limit sets and clears", async () => {
 		const db = freshDb();
@@ -309,13 +414,38 @@ describe("review parity cases", () => {
 		expect(out).toContain("[limited, disabled]");
 		expect(out).toContain("no reason was recorded for this park");
 	});
-	test("settings keeps the stored length while the switch is off", async () => {
+	test("settings keeps the stored interval while the check is off", async () => {
 		const db = freshDb();
 		writeRebalance(db, "90m");
 		writeRebalanceAuto(db, false);
 		const out = await runCommand({ ctx: {} as never, db, raw: "settings" });
-		expect(out).toContain("Rebalance after: off");
+		expect(out).toContain("Check every: off");
 		expect(out).toContain("stored 90m");
+		expect(out).not.toContain("Rebalance after");
+	});
+	test("the check command speaks check every and covers the interval", async () => {
+		const db = freshDb();
+		const set = await runCommand({ ctx: {} as never, db, raw: "check 90m" });
+		expect(set).toContain("checked every 90m");
+		const settings = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(settings).toContain("Check every: 90m");
+		const off = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "rebalance off",
+		});
+		expect(off).toContain("no longer checked");
+		const after = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(after).toContain("Check every: off");
+		expect(after).toContain("stored 90m");
 	});
 	test("diag survives a missing catalogue", async () => {
 		const db = freshDb();

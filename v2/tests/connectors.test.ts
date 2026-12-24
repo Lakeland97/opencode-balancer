@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 
 import { saveAccount, setAccountEnabled } from "../core/accounts";
 import { saveChain } from "../core/chains";
-import { setAssumeWindows } from "../core/priority";
+import { setUnknownWindowMode, setUnknownWindowSize } from "../core/context";
 import { migrate } from "../core/schema";
 import {
 	invalidateCatalog,
@@ -13,7 +13,6 @@ import {
 	resolveChain,
 } from "../server/connectors";
 import {
-	cachedRemoteModels,
 	invalidateRemoteModels,
 	refreshRemoteModels,
 } from "../server/remote-models";
@@ -517,8 +516,9 @@ describe("provider re-declaration", () => {
 			invalidateRemoteModels();
 			// The catalogue read is never awaited by routing, so the first pass
 			// starts it and the second one sees the answer.
-			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await refreshRemoteModels(db, [
+				{ baseURL: "https://p2.invalid/v1", providerID: "p2" },
+			]);
 			invalidateCatalog();
 			const catalog = await loadCatalog(ctxWith(host), db);
 			const family = catalog.families.find(
@@ -551,8 +551,9 @@ describe("provider re-declaration", () => {
 			)) as unknown as typeof fetch;
 		try {
 			invalidateRemoteModels();
-			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await refreshRemoteModels(db, [
+				{ baseURL: "https://p2.invalid/v1", providerID: "p2" },
+			]);
 			invalidateCatalog();
 			const catalog = await loadCatalog(ctxWith(host), db);
 			const family = catalog.families.find(
@@ -580,8 +581,9 @@ describe("provider re-declaration", () => {
 			new Response("nope", { status: 404 })) as unknown as typeof fetch;
 		try {
 			invalidateRemoteModels();
-			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await refreshRemoteModels(db, [
+				{ baseURL: "https://p2.invalid/v1", providerID: "p2" },
+			]);
 			invalidateCatalog();
 			const catalog = await loadCatalog(ctxWith(host), db);
 			const family = catalog.families.find(
@@ -615,8 +617,9 @@ describe("provider re-declaration", () => {
 		}) as unknown as typeof fetch;
 		try {
 			invalidateRemoteModels();
-			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await refreshRemoteModels(db, [
+				{ baseURL: "https://p2.invalid/v1", providerID: "p2" },
+			]);
 
 			expect(sent).toBeDefined();
 			const headers = sent?.headers as Record<string, string>;
@@ -835,23 +838,44 @@ describe("borrowing a window from an identical model", () => {
 		return loadCatalog(hostWith(providers, []), db);
 	}
 
-	test("the switch is what turns it on", async () => {
+	test("automatic borrowing is the default and ignores old per-provider keys", async () => {
 		const db = freshDb();
-		const before = await twoSides(db);
-		expect(
-			before.families[0]?.targets.find((t) => t.providerID === "p1")
-				?.contextSource,
-		).toBe("unknown");
-
-		setAssumeWindows(db, "p1", true);
-		invalidateCatalog();
-		const after = await loadCatalog(hostWith(providers, []), db);
+		// A store written by the per-provider switch version may still hold an
+		// off key; it must not disable the new global automatic default.
+		db.query(
+			"INSERT INTO settings (key, value) VALUES ('assume_windows:p1', '0')",
+		).run();
+		const after = await twoSides(db);
 		const borrowed = after.families[0]?.targets.find(
 			(target) => target.providerID === "p1",
 		);
 		expect(borrowed?.context).toBe(1_000_000);
 		expect(borrowed?.contextSource).toBe("assumed");
 		expect(borrowed?.assumedFrom).toBe("p2");
+	});
+
+	test("manual applies one global size to every unknown window", async () => {
+		const db = freshDb();
+		setUnknownWindowMode(db, "manual");
+		setUnknownWindowSize(db, "128");
+		const catalog = await twoSides(db);
+		const target = catalog.families[0]?.targets.find(
+			(entry) => entry.providerID === "p1",
+		);
+		expect(target?.context).toBe(128_000);
+		expect(target?.contextSource).toBe("manual");
+		expect(target?.assumedFrom).toBe("");
+	});
+
+	test("manual with no size stored leaves the window unknown", async () => {
+		const db = freshDb();
+		setUnknownWindowMode(db, "manual");
+		const catalog = await twoSides(db);
+		const target = catalog.families[0]?.targets.find(
+			(entry) => entry.providerID === "p1",
+		);
+		expect(target?.context).toBeUndefined();
+		expect(target?.contextSource).toBe("unknown");
 	});
 
 	test("the smallest published answer wins", async () => {
@@ -870,7 +894,6 @@ describe("borrowing a window from an identical model", () => {
 			},
 			["p1", "p2", "p3"],
 		);
-		setAssumeWindows(db, "p1", true);
 		invalidateCatalog();
 		const catalog = await loadCatalog(
 			hostWith(
@@ -898,7 +921,6 @@ describe("borrowing a window from an identical model", () => {
 			},
 			["p1", "p2"],
 		);
-		setAssumeWindows(db, "p1", true);
 		invalidateCatalog();
 		const catalog = await loadCatalog(hostWith(providers, []), db);
 		const tee = catalog.families.find((family) =>
@@ -986,8 +1008,9 @@ describe("a pay-per-use feed does not invent rows", () => {
 				{ headers: { "content-type": "application/json" }, status: 200 },
 			)) as unknown as typeof fetch;
 		try {
-			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await refreshRemoteModels(db, [
+				{ baseURL: "https://p2.invalid/v1", providerID: "p2" },
+			]);
 
 			const catalog = await loadCatalog(ctxWith(host), db);
 			const keys = catalog.families.map((family) => family.key);
@@ -1022,8 +1045,9 @@ describe("a pay-per-use feed does not invent rows", () => {
 				{ headers: { "content-type": "application/json" }, status: 200 },
 			)) as unknown as typeof fetch;
 		try {
-			cachedRemoteModels(db, "p2", "https://p2.invalid/v1");
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await refreshRemoteModels(db, [
+				{ baseURL: "https://p2.invalid/v1", providerID: "p2" },
+			]);
 
 			const catalog = await loadCatalog(ctxWith(host), db);
 			const family = catalog.families.find(

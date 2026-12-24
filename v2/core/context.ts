@@ -43,9 +43,11 @@ const bufferKey = "context_buffer";
  */
 const bufferEnforceKey = "context_buffer_enforce";
 /**
- * Whether a conversation that reaches its limit is compacted (the default) or
- * rolled: the host is asked for a summary in `compact`; in `rolling` the older
- * turns are dropped on the way out and only the newest ones are kept.
+ * Whether a conversation that reaches its limit is compacted (the default),
+ * rolled, or trimmed: the host is asked for a summary in `compact`; in `rolling`
+ * the older turns are dropped on the way out and only the newest kept tokens
+ * survive; in `trim` the older turns are dropped on the way out just enough for
+ * the request to stay at the limit.
  */
 const contextModeKey = "context_mode";
 /** How many tokens the rolling window keeps, as the user typed it. */
@@ -58,6 +60,10 @@ export const CONTEXT_KEEP_DEFAULT = 15_000;
  * absent until one has, when the figure measured from the host's source stands.
  */
 const compactPromptKey = "compact_prompt_tokens";
+/** How windows a connector publishes nothing for are resolved. */
+const unknownWindowModeKey = "unknown_window_mode";
+/** The size manual unknown-window mode applies, as the user typed it. */
+const unknownWindowSizeKey = "unknown_window_size";
 
 /** Whether a value is a share the balancer would accept from the user. */
 function isValidPercent(percent: number | undefined): percent is number {
@@ -157,33 +163,11 @@ export function parseLimit(value: string) {
 }
 
 /**
- * The rolling keep as the user typed it: a size in thousands, never a share.
- *
- * A share would have to be a share of some window, and the keep belongs to no
- * single window: one session can move between models. So only a size names it.
+ * The rolling keep as the user typed it: a size or a share of the effective
+ * context limit (after the buffer), so 50% of a 350k cut is 175k.
  */
-export function parseContextKeep(
-	value: string,
-):
-	| { ok: true; size: { tokens: number } | undefined }
-	| { ok: false; message: string } {
-	const trimmed = value.trim();
-	if (trimmed === "") return { ok: true, size: undefined };
-
-	const tokens = /^(\d+(?:\.\d+)?)([km])?$/i.exec(trimmed);
-	if (tokens) {
-		const unit = tokens[2]?.toLowerCase() ?? "k";
-		const scale = unit === "m" ? 1_000_000 : 1_000;
-		const count = Math.round(Number(tokens[1]) * scale);
-		if (count > 0 && count <= DECLARED_CONTEXT) {
-			return { ok: true, size: { tokens: count } };
-		}
-	}
-
-	return {
-		message: `"${value}" is not a rolling keep: give a size in thousands, like 15 for 15k.`,
-		ok: false,
-	};
+export function parseContextKeep(value: string) {
+	return parseSizeOrShare(value, "rolling keep");
 }
 
 /** A stored value in the form the decision needs; unreadable means unset. */
@@ -273,14 +257,17 @@ export function setBufferEnforcement(
 /**
  * How a conversation that reaches its limit makes room: `compact` asks the host
  * to summarise it, `rolling` drops the older turns on the way out and keeps the
- * most recent kept tokens. Compact is the default, so an installation that
- * predates the choice keeps the behaviour it had.
+ * most recent kept tokens, and `trim` drops only the oldest turns needed to stay
+ * at the limit. Compact is the default, so an installation that predates the
+ * choice keeps the behaviour it had.
  */
-export type ContextMode = "compact" | "rolling";
+export type ContextMode = "compact" | "rolling" | "trim";
 
-/** Compact, unless the user chose to roll the window instead. */
+/** Compact, unless the user chose to roll or trim the window instead. */
 export function readContextMode(db: Database): ContextMode {
-	return readText(db, contextModeKey) === "rolling" ? "rolling" : "compact";
+	const stored = readText(db, contextModeKey);
+	if (stored === "rolling" || stored === "trim") return stored;
+	return "compact";
 }
 
 export function setContextMode(db: Database, value: ContextMode): void {
@@ -295,17 +282,98 @@ export function readContextKeep(db: Database): string | undefined {
 /**
  * The rolling keep in tokens. An unset value is the default, and a stored value
  * no setter would have accepted falls back to it rather than deciding anything.
+ * A share is measured against the effective context limit: the target's cut
+ * when the caller knows it, otherwise the global cut from stored settings.
  */
-export function readContextKeepTokens(db: Database): number {
+export function readContextKeepTokens(
+	db: Database,
+	limitTokens?: number,
+): number {
 	const stored = readText(db, contextKeepKey);
 	if (stored === undefined) return CONTEXT_KEEP_DEFAULT;
 	const parsed = parseContextKeep(stored);
-	return parsed.ok && parsed.size ? parsed.size.tokens : CONTEXT_KEEP_DEFAULT;
+	if (!parsed.ok || !parsed.size) return CONTEXT_KEEP_DEFAULT;
+	if ("tokens" in parsed.size) return parsed.size.tokens;
+	const base =
+		typeof limitTokens === "number" && limitTokens > 0
+			? limitTokens
+			: effectiveThreshold({
+					buffer: readBufferSpec(db),
+					bufferEnforcement: readBufferEnforcement(db),
+					globalLimit: readLimitSpec(db),
+					promptTokens: readCompactPromptTokens(db),
+				});
+	return base > 0 ? measure(parsed.size, base) : CONTEXT_KEEP_DEFAULT;
 }
 
 /** An empty value restores the default. Callers validate before storing. */
 export function setContextKeep(db: Database, value: string): void {
 	writeText(db, contextKeepKey, value);
+}
+
+/**
+ * How windows no connector publishes are answered. `auto` borrows the smallest
+ * window an identically named model publishes elsewhere; `manual` applies one
+ * size to every unknown window.
+ */
+export type UnknownWindowMode = "auto" | "manual";
+
+/** Automatic borrowing, unless the user chose one manual size instead. */
+export function readUnknownWindowMode(db: Database): UnknownWindowMode {
+	return readText(db, unknownWindowModeKey) === "manual" ? "manual" : "auto";
+}
+
+export function setUnknownWindowMode(
+	db: Database,
+	mode: UnknownWindowMode,
+): void {
+	writeText(db, unknownWindowModeKey, mode);
+}
+
+/**
+ * The manual unknown window as typed: a size only, since a share needs a window
+ * to be a share of and this value is what stands in for an unknown one.
+ */
+export function parseUnknownWindow(value: string) {
+	const trimmed = value.trim();
+	if (trimmed === "") return { ok: true as const, size: undefined };
+	const tokens = /^(\d+(?:\.\d+)?)([km])?$/i.exec(trimmed);
+	if (tokens) {
+		const unit = tokens[2]?.toLowerCase() ?? "k";
+		const scale = unit === "m" ? 1_000_000 : 1_000;
+		const count = Math.round(Number(tokens[1]) * scale);
+		if (count > 0 && count <= DECLARED_CONTEXT) {
+			return { ok: true as const, size: { tokens: count } };
+		}
+	}
+	return {
+		message: `"${value}" is not an unpublished window size: give a size in thousands, like 20 for 20k, or with a k or m suffix.`,
+		ok: false as const,
+	};
+}
+
+/** The manual unknown window as a token count, or 0 when it is unset or invalid. */
+export function unknownWindowTokens(value: string): number {
+	const parsed = parseUnknownWindow(value);
+	return parsed.ok && parsed.size ? parsed.size.tokens : 0;
+}
+
+/** The manual unknown window as typed, or undefined when none is stored. */
+export function readUnknownWindowSize(db: Database): string | undefined {
+	return readText(db, unknownWindowSizeKey);
+}
+
+/** The manual unknown window in tokens, or undefined when unset or invalid. */
+export function readUnknownWindowTokens(db: Database): number | undefined {
+	const stored = readText(db, unknownWindowSizeKey);
+	if (stored === undefined) return undefined;
+	const parsed = parseUnknownWindow(stored);
+	return parsed.ok && parsed.size ? parsed.size.tokens : undefined;
+}
+
+/** An empty value clears the manual size. Callers validate before storing. */
+export function setUnknownWindowSize(db: Database, value: string): void {
+	writeText(db, unknownWindowSizeKey, value);
 }
 
 /**
@@ -638,10 +706,14 @@ export function bufferTokens(value: string): number {
 
 /**
  * What a rolling keep as typed works out to in tokens, for the readout that
- * confirms `15` means fifteen thousand. Empty, unreadable or a share reports 0;
- * the decision itself falls back to the built-in 15k for anything unset.
+ * confirms `15` means fifteen thousand or `50%` of a 350k limit means 175k.
+ * Empty or unreadable reports 0; the decision itself falls back to the built-in
+ * 15k for anything unset. A share needs a positive limit to measure against.
  */
-export function contextKeepTokens(value: string): number {
+export function contextKeepTokens(value: string, limitTokens?: number): number {
 	const parsed = parseContextKeep(value);
-	return parsed.ok && parsed.size ? parsed.size.tokens : 0;
+	if (!parsed.ok || !parsed.size) return 0;
+	if ("tokens" in parsed.size) return parsed.size.tokens;
+	if (typeof limitTokens !== "number" || limitTokens <= 0) return 0;
+	return measure(parsed.size, limitTokens);
 }

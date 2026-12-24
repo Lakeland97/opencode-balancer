@@ -14,16 +14,18 @@ import {
 	readContextKeep,
 	readContextMode,
 	readLimit,
+	readUnknownWindowMode,
+	readUnknownWindowSize,
 } from "../core/context";
-import { getAssumeWindows, getBalancingEnabled } from "../core/priority";
+import { getBalancingEnabled } from "../core/priority";
 import { getRebalanceAuto, readRebalance } from "../core/rebalance";
 import { Balancer } from "../rpc";
 import { listChainRows } from "./chain-actions";
-import { nextRebalanceAt } from "./hooks";
+import { writeCheckEvery, writeCheckEveryAuto } from "./check-every";
+import { nextCheckAt } from "./hooks";
 import { clearLog, readLog } from "./log";
 import { servedEntries } from "./route-memory";
 import {
-	writeAssumeWindows,
 	writeBalancing,
 	writeBufferEnforcement,
 	writeContextBuffer,
@@ -31,8 +33,8 @@ import {
 	writeContextLimit,
 	writeContextMode,
 	writeModelLimit,
-	writeRebalance,
-	writeRebalanceAuto,
+	writeUnknownWindowMode,
+	writeUnknownWindowSize,
 } from "./settings";
 import { usePinFor } from "./use-pin";
 import {
@@ -144,8 +146,8 @@ export async function registerBalancerRpc({
 		contextLimit: async () => ({ value: readLimit(db) ?? "" }),
 
 		// The context mode and the size the rolling window keeps, as typed; empty
-		// means the built-in 15k. The panel shows the keep even while the mode is
-		// compact so turning rolling on says what it will keep.
+		// means the built-in 15k. The keep is returned in every mode so turning
+		// rolling on still says what it will keep; the panels hide it otherwise.
 		contextMode: async () => ({
 			keep: readContextKeep(db) ?? "",
 			mode: readContextMode(db),
@@ -269,7 +271,6 @@ export async function registerBalancerRpc({
 			return {
 				entries: orderedAccounts(db).map((account, position) => ({
 					alias: account.alias,
-					assumeWindows: getAssumeWindows(db, account.providerID),
 					enabled: !account.disabled,
 					freeOnly: account.freeOnly,
 					name: names.get(account.providerID) ?? account.providerID,
@@ -280,26 +281,19 @@ export async function registerBalancerRpc({
 		},
 
 		rebalance: async () => ({
-			// Whether the periodic re-check runs at all, and the length it waits
-			// between checks. The length is reported even when the switch is off,
-			// so the field keeps showing what turning it back on would restore.
+			// Whether the periodic check of limited credentials runs at all, and
+			// the interval it waits between checks. The interval is reported even
+			// when the switch is off, so the field keeps showing what turning it
+			// back on would restore.
 			auto: getRebalanceAuto(db),
-			// When a row next checks the head of its order, in ms, or 0 when
+			// When the next check of limited credentials is due, in ms, or 0 when
 			// nothing is counting down. The panel shows it as "(in 4h 12m)", which
 			// is the question the field is actually asking.
-			nextAt: nextRebalanceAt(db) ?? 0,
+			nextAt: nextCheckAt(db) ?? 0,
 			// As typed, empty when it has never been set: the field's placeholder
 			// then shows the built-in default rather than pretending it was typed.
 			value: readRebalance(db) ?? "",
 		}),
-
-		setAssumeWindows: async (input) => {
-			const { providerID, enabled } = input as {
-				providerID: string;
-				enabled: boolean;
-			};
-			return writeAssumeWindows(db, providerID, enabled);
-		},
 
 		setBalancing: async (input) => {
 			const { enabled } = input as { enabled: boolean };
@@ -356,12 +350,22 @@ export async function registerBalancerRpc({
 
 		setRebalance: async (input) => {
 			const { value } = input as { value: string };
-			return writeRebalance(db, value);
+			return writeCheckEvery(db, value);
 		},
 
 		setRebalanceAuto: async (input) => {
 			const { enabled } = input as { enabled: boolean };
-			return writeRebalanceAuto(db, enabled);
+			return writeCheckEveryAuto(db, enabled);
+		},
+
+		setUnknownWindowMode: async (input) => {
+			const { mode } = input as { mode: string };
+			return writeUnknownWindowMode(db, mode);
+		},
+
+		setUnknownWindowSize: async (input) => {
+			const { value } = input as { value: string };
+			return writeUnknownWindowSize(db, value);
 		},
 
 		status: async () => {
@@ -374,6 +378,11 @@ export async function registerBalancerRpc({
 				providers: new Set(accounts.map((account) => account.providerID)).size,
 			};
 		},
+
+		unknownWindow: async () => ({
+			mode: readUnknownWindowMode(db),
+			value: readUnknownWindowSize(db) ?? "",
+		}),
 
 		use: async (input) => {
 			const { providerID, alias } = input as Pair;

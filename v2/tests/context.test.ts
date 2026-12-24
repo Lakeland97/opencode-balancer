@@ -12,6 +12,7 @@ import {
 	parseBuffer,
 	parseContextKeep,
 	parseLimit,
+	parseUnknownWindow,
 	readBuffer,
 	readBufferEnforcement,
 	readBufferSpec,
@@ -23,12 +24,18 @@ import {
 	readLimitSpec,
 	readModelLimit,
 	readModelLimitSpec,
+	readUnknownWindowMode,
+	readUnknownWindowSize,
+	readUnknownWindowTokens,
 	setBuffer,
 	setBufferEnforcement,
 	setContextKeep,
 	setContextMode,
 	setLimit,
 	setModelLimit,
+	setUnknownWindowMode,
+	setUnknownWindowSize,
+	unknownWindowTokens,
 	writeCompactPromptTokens,
 } from "../core/context";
 import { migrate } from "../core/schema";
@@ -671,22 +678,34 @@ describe("a limit above the window the request lands in", () => {
 });
 
 describe("the context mode and rolling keep", () => {
-	test("the mode reads as compact until rolling is chosen", () => {
+	test("the mode reads as compact until rolling or trim is chosen", () => {
 		const db = freshDb();
 		expect(readContextMode(db)).toBe("compact");
 
 		setContextMode(db, "rolling");
 		expect(readContextMode(db)).toBe("rolling");
 
+		setContextMode(db, "trim");
+		expect(readContextMode(db)).toBe("trim");
+
 		setContextMode(db, "compact");
 		expect(readContextMode(db)).toBe("compact");
 
 		// A value no setter would have written reads as the default rather than
-		// as a third mode that decides nothing.
+		// as an unknown mode that decides nothing.
 		db.query(
 			"INSERT INTO settings (key, value) VALUES ('context_mode', 'sometimes') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 		).run();
 		expect(readContextMode(db)).toBe("compact");
+	});
+
+	test("the rolling keep stays stored independently of the mode", () => {
+		const db = freshDb();
+		setContextKeep(db, "20");
+		setContextMode(db, "trim");
+		expect(readContextKeep(db)).toBe("20");
+		expect(readContextKeepTokens(db)).toBe(20_000);
+		expect(readContextKeepTokens(db, 100_000)).toBe(20_000);
 	});
 
 	test("the rolling keep is a size in thousands and defaults to 15k", () => {
@@ -718,28 +737,128 @@ describe("the context mode and rolling keep", () => {
 		expect(readContextKeepTokens(db)).toBe(15_000);
 	});
 
-	test("a share is refused for the rolling keep, and a bad stored row falls back", () => {
-		for (const bad of ["10%", "lots", "0", "-5", "2m", "20%%"]) {
+	test("the rolling keep accepts a share and resolves it against the effective context limit", () => {
+		const db = freshDb();
+		expect(parseContextKeep("10%")).toEqual({
+			ok: true,
+			size: { percent: 10 },
+		});
+		expect(parseContextKeep("1%")).toEqual({
+			ok: true,
+			size: { percent: 1 },
+		});
+		expect(parseContextKeep("99%")).toEqual({
+			ok: true,
+			size: { percent: 99 },
+		});
+		for (const bad of ["0%", "100%", "10%%"]) {
+			const parsed = parseContextKeep(bad);
+			expect(parsed.ok).toBe(false);
+			if (!parsed.ok) expect(parsed.message).toContain("share");
+		}
+
+		// A share needs the context limit it is a share of. Without one there is
+		// no declared-window fallback: the declared 1M is not the limit.
+		expect(contextKeepTokens("10%")).toBe(0);
+		expect(contextKeepTokens("10%", 200_000)).toBe(20_000);
+		expect(contextKeepTokens("50%", 350_000)).toBe(175_000);
+		expect(contextKeepTokens("15", 360_000)).toBe(15_000);
+
+		setLimit(db, "350");
+		setBufferEnforcement(db, "necessary");
+		setContextKeep(db, "10%");
+		expect(readContextKeep(db)).toBe("10%");
+		expect(readContextKeepTokens(db)).toBe(35_000);
+		expect(readContextKeepTokens(db, 200_000)).toBe(20_000);
+		setContextKeep(db, "50%");
+		expect(readContextKeepTokens(db)).toBe(175_000);
+		setContextKeep(db, "");
+		expect(readContextKeepTokens(db)).toBe(15_000);
+	});
+
+	test("a bad stored rolling keep falls back to the default", () => {
+		const db = freshDb();
+		expect(contextKeepTokens("15")).toBe(15_000);
+		expect(contextKeepTokens("15k")).toBe(15_000);
+		expect(contextKeepTokens("")).toBe(0);
+		expect(contextKeepTokens("lots")).toBe(0);
+		for (const bad of ["lots", "0", "-5", "2m"]) {
 			const parsed = parseContextKeep(bad);
 			expect(parsed.ok).toBe(false);
 			if (!parsed.ok) expect(parsed.message).toContain("rolling keep");
 		}
 
-		const db = freshDb();
 		db.query(
 			"INSERT INTO settings (key, value) VALUES ('context_keep', 'lots')",
 		).run();
 		// The text is what the field shows, but it decides nothing.
 		expect(readContextKeep(db)).toBe("lots");
 		expect(readContextKeepTokens(db)).toBe(15_000);
+	});
+});
 
-		// The readout confirms `15` means fifteen thousand and stays out of the
-		// way for anything the parser would refuse or leave to the default.
-		expect(contextKeepTokens("15")).toBe(15_000);
-		expect(contextKeepTokens("15k")).toBe(15_000);
-		expect(contextKeepTokens("")).toBe(0);
-		expect(contextKeepTokens("10%")).toBe(0);
-		expect(contextKeepTokens("lots")).toBe(0);
+describe("the global unknown window", () => {
+	test("modes are automatic by default and switch round trip", () => {
+		const db = freshDb();
+		expect(readUnknownWindowMode(db)).toBe("auto");
+		setUnknownWindowMode(db, "manual");
+		expect(readUnknownWindowMode(db)).toBe("manual");
+		setUnknownWindowMode(db, "auto");
+		expect(readUnknownWindowMode(db)).toBe("auto");
+
+		db.query(
+			"INSERT INTO settings (key, value) VALUES ('unknown_window_mode', 'sometimes') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		).run();
+		expect(readUnknownWindowMode(db)).toBe("auto");
+	});
+
+	test("a manual size accepts sizes only and refuses shares", () => {
+		expect(parseUnknownWindow("200")).toEqual({
+			ok: true,
+			size: { tokens: 200_000 },
+		});
+		expect(parseUnknownWindow("200k")).toEqual({
+			ok: true,
+			size: { tokens: 200_000 },
+		});
+		expect(parseUnknownWindow("1m")).toEqual({
+			ok: true,
+			size: { tokens: 1_000_000 },
+		});
+		expect(parseUnknownWindow("0.5")).toEqual({
+			ok: true,
+			size: { tokens: 500 },
+		});
+		expect(parseUnknownWindow("")).toEqual({ ok: true, size: undefined });
+
+		for (const bad of ["10%", "lots", "0", "-5", "2m"]) {
+			const parsed = parseUnknownWindow(bad);
+			expect(parsed.ok).toBe(false);
+			if (!parsed.ok) expect(parsed.message).toContain("unpublished window");
+		}
+		expect(unknownWindowTokens("200")).toBe(200_000);
+		expect(unknownWindowTokens("")).toBe(0);
+		expect(unknownWindowTokens("10%")).toBe(0);
+	});
+
+	test("the manual size stores as typed, clears, and ignores a bad stored row", () => {
+		const db = freshDb();
+		expect(readUnknownWindowSize(db)).toBeUndefined();
+		expect(readUnknownWindowTokens(db)).toBeUndefined();
+
+		setUnknownWindowSize(db, "200");
+		expect(readUnknownWindowSize(db)).toBe("200");
+		expect(readUnknownWindowTokens(db)).toBe(200_000);
+
+		setUnknownWindowSize(db, "");
+		expect(readUnknownWindowSize(db)).toBeUndefined();
+		expect(readUnknownWindowTokens(db)).toBeUndefined();
+
+		db.query(
+			"INSERT INTO settings (key, value) VALUES ('unknown_window_size', '10%')",
+		).run();
+		expect(readUnknownWindowSize(db)).toBe("10%");
+		expect(readUnknownWindowTokens(db)).toBeUndefined();
 	});
 });
 

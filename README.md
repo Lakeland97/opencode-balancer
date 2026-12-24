@@ -151,37 +151,43 @@ offer its model, there is no alternative the park is protecting; leaving the cal
 it to the stub, and the session would see a transport failure that explains nothing. A park is still
 honoured everywhere it can be: this is the last resort, not the first choice.
 
-That trail is not honoured forever. It is dropped once the session has sat **idle** for the window,
-and the order starts again from the head — measured from the last routed request, not from a clock, so
-a session that keeps talking never reaches it however long it runs. Provider quotas refill on a
-five-hour window, so by then the credentials this session had already tried are worth trying first
-again. The panel line under the title is `rebalance after`: the toggle says whether idleness drops a
-trail at all, and the field beside it says after how long. The field takes a number and a unit —
-`90m`, `5h`, `1d 2h` — and an empty field keeps the built-in five hours; typing `0`, `never` or `off`
-is the switch being turned off, and typing any length again turns it back on, so the two controls
-never disagree about the same row. With it off, nothing ages a trail out by itself and only a change
-to the order starts a session over. What is *not* dropped is a park — that is the provider's own
-clock and expires on its own schedule, so a call is never sent back to something still limited except
-by the last-resort rule above.
+That trail is not honoured forever. Every `check every` interval (five hours by default) the balancer
+probes each credential marked `limited` with one minimal completion request against the model and
+endpoint that credential would serve. A valid completion clears its `limited` park — the reason and
+refill time go with it — and drops the trail, pin and served note of every row that credential can
+serve, so routing starts over from the head of the order and can pick the first credential that
+answered. Healthy credentials are never sent a probe. The panel line under the title is `check every`:
+the toggle says whether the periodic check runs at all, and the field beside it says how often. The
+field takes a number and a unit — `90m`, `5h`, `1d 2h` — and an empty field keeps the built-in five
+hours; typing `0`, `never` or `off` turns the check off, and typing any interval again turns it back
+on, so the two controls never disagree about the same setting. The check is lazy: it runs on the next
+balancer request after the interval, not on a background timer, so nothing is sent while OpenCode is
+idle. With it off, a limited credential is cleared only when routing next tries it or when a change to
+the order starts a session over. A failed probe leaves the credential parked and the current target
+serving.
 
 Changing the order — picking a credential, reordering one, switching one on or off, editing a chain,
 turning balancing back on — starts every session over at once, not after the current trail expires.
 The trail and the pinned route are dropped, so the next request derives its route from the order as
-it now stands; the window restarts from that request. A pick also clears that credential's park, so it
-serves on the very next request. Picking a credential therefore does what the user asked: the choice
-applies now, and the session then walks forward from it as it would have on its own.
+it now stands; the check clock is dropped too, so the next check is a full interval from the next
+request rather than one inherited from the order that stopped existing. A pick also clears that
+credential's park, so it serves on the very next request. Picking a credential therefore does what the
+user asked: the choice applies now, and the session then walks forward from it as it would have on
+its own.
 
-`limited` therefore means **failed, and not yet tried again** — it is cleared by the next routing
-attempt, or by picking the credential again, not by a clock. Hovering the marker shows what the
-endpoint actually reported: the HTTP status, or the host's typed error when it raised one.
+`limited` therefore means **failed, and not yet checked again** — it is cleared by a valid answer to
+the periodic check, by the next routing attempt, or by picking the credential again, not merely by
+its own clock running out. Hovering the marker shows what the endpoint actually reported: the HTTP
+status, or the host's typed error when it raised one.
 
 When the endpoint names a time for its own refill, that goes on a subline under the row — `resets
 14:21`, or `resets Nov 26 14:21` when it is not today. It is read out of the provider's words, which
 arrive in the shapes the log has actually carried: `resets in 12d 23h`, `resets at
 2026-11-14T14:21:16.768Z`, and a plain clock time such as `They reset at 11:27 AM.` A time with no date
 is the next time that clock comes round; a time already past, or a year out, is refused rather than
-shown. This is evidence, not a promise: the marker still clears the moment the credential is tried
-again, so the two lines say different things and the subline is worded from the provider's side. A
+shown. This is evidence, not a promise: the marker still clears the moment the credential answers a
+check or is tried again, so the two lines say different things and the subline is worded from the
+provider's side. A
 park with no words in it — a plain `429` with only a `Retry-After` header — gets no subline, because
 the endpoint said nothing about its quota and a date carried over from an older failure would be a
 claim it never made.
@@ -189,7 +195,7 @@ claim it never made.
 A credential row carries one of four markers. `active` means **the balancer can send here**: it is
 switched on and not sitting out a park. `pending` means you picked it with `use` and the next
 request starts on it. `in use` means it served the most recent request. `limited` means it failed and
-has not been tried since. Two keys on one provider are two rows, so both can read
+has not been checked or tried since. Two keys on one provider are two rows, so both can read
 `active` — the marker is about whether that credential can serve, not about which one is next.
 
 Inside an expanded row the same words mark the **target** the balancer would send the next request to:
@@ -198,8 +204,8 @@ and only one target ever carries it — the rest say nothing while healthy, and 
 `unavailable` when they are not.
 
 The panel's segments are separated by hairlines, in the order `Balancer`, `context limit`, `providers`,
-`models`, `diagnostics`, `log`. Under the title row sits `rebalance after` — the switch for the idle
-window and the field for its length — then the `context limit` field. `diagnostics` carries the build
+`models`, `diagnostics`, `log`. Under the title row sits `check every` — the switch for the periodic
+limited-credential check and the field for its interval — then the `context limit` field. `diagnostics` carries the build
 stamp, when the values on screen were last read in full, what is loaded, and the `refresh` button —
 the plumbing, kept off the name line.
 
@@ -212,12 +218,13 @@ The panel lists only rows that route between providers, or that you built by han
 under their brand where a brand has more than one, and every row, group and the whole section can be
 folded away; `collapse all` / `expand all` folds the lot at once. The panel opens folded.
 
-The `context limit` field at the top is where the balancer compacts a conversation, and the number beside
+The `context limit` field at the top is where the balancer acts on a conversation at its limit, and the number beside
 it is what it **actually cuts at** — the limit with the buffer already taken off. It takes either a **size
 in thousands** — `200` is two hundred thousand, `0.5` is five hundred — or a **share of the 1M** window
 every balancer model declares, like `20%`. It is stored in the plugin's own database, never in
 `opencode.json`, and nothing needs to reload for it to take effect: the balancer watches the conversation
-and asks the host to compact when it reaches the threshold. A model that needs its own limit overrides it,
+and, in compact mode, asks the host to compact when it reaches the threshold; rolling and trim drop the
+oldest turns on the way out instead (see below). A model that needs its own limit overrides it,
 see below. An empty field restores the default limit of `20%` — 200k, cut at 180k.
 
 ### Context and compaction
@@ -272,13 +279,21 @@ conversation has to fit whichever model comes next. Auxiliary calls are not part
 summary or a one-off generation runs in the session but is not the conversation, so its model never
 becomes the one the conversation is cut for.
 
+The **context mode** chooses what a conversation at its limit does: `compact` (the default) asks the
+host to summarise it, `rolling` drops the older turns on the way out and keeps only the newest
+`context_keep` tokens, and `trim` drops only the oldest turns needed to stay at the limit — keeping
+more of the conversation than rolling when the limit has room for it. Rolling and trim never ask the
+host to compact and never change the stored history; both cut whole turns at user-message boundaries,
+so tool calls and their results stay together and the newest turn is always kept. The panel's context
+mode select switches between the three, and shows the rolling keep only while rolling is selected.
+
 The balancer watches `session.step.ended`, whose token counts are the same per-request figure the host
 shows against the model's limit, and sums input, output, reasoning, and both cache fields. A session
 the balancer never routed is never compacted, and a compaction already in flight is never doubled: the
 guard re-arms only once the conversation is back under the threshold, or a failed compaction is
 retried. The limits and the buffer are stored in the plugin's `settings` table (`context_limit`,
-`model_limit:<row>`, `context_buffer`, `context_buffer_enforce`); a bare number an earlier version left
-under the old names is read as the share it then meant.
+`model_limit:<row>`, `context_buffer`, `context_buffer_enforce`, `context_mode`, `context_keep`); a
+bare number an earlier version left under the old names is read as the share it then meant.
 
 There is no `compaction.buffer` any more: if you have one in your config, the balancer ignores it and
 you can delete it.
@@ -329,7 +344,7 @@ well, with its reason, so a cut-off in the conversation is always explained here
 /balancer limit <value|default>       context limit as a size or a share
 /balancer buffer <value|default> [always|necessary]
 /balancer buffer <always|necessary>   when the buffer applies
-/balancer rebalance on [length] | off | <length> | default
+/balancer check on [length] | off | <length> | default
 /balancer priority                    credential order with each one's switches
 /balancer chains                      custom rows, or automatic rows with several targets
 /balancer chain <model>               targets for a row, in the order they are tried

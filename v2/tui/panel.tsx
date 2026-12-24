@@ -19,6 +19,7 @@ import {
 	contextKeepTokens,
 	cutFor,
 	formatTokens,
+	unknownWindowTokens,
 } from "../core/context";
 import { credentialDetail, formatAttempt, routeMarkers } from "../core/format";
 import { formatRemaining } from "../core/rebalance";
@@ -39,6 +40,7 @@ import type {
 	RebalanceState,
 	Reply,
 	Status,
+	UnknownWindowState,
 } from "../types";
 import {
 	beginGrab,
@@ -117,6 +119,10 @@ export function BalancerPanel(props: {
 		keep: "",
 		mode: "compact",
 	});
+	const [unknownWindow, setUnknownWindow] = createSignal<UnknownWindowState>({
+		mode: "auto",
+		value: "",
+	});
 	const [rebalance, setRebalance] = createSignal<RebalanceState>({
 		auto: false,
 		nextAt: 0,
@@ -148,10 +154,11 @@ export function BalancerPanel(props: {
 					client.priority({}),
 					client.inUse({}),
 				]);
-			const [limit, buffer, mode, after, nextLog] = await Promise.all([
+			const [limit, buffer, mode, unknown, after, nextLog] = await Promise.all([
 				client.contextLimit({}),
 				client.contextBuffer({}),
 				client.contextMode({}),
+				client.unknownWindow({}),
 				client.rebalance({}),
 				client.log({}),
 			]);
@@ -166,6 +173,7 @@ export function BalancerPanel(props: {
 			setContextLimit(limit as ContextState);
 			setContextBuffer(buffer as BufferState);
 			setContextMode(mode as ContextModeState);
+			setUnknownWindow(unknown as UnknownWindowState);
 			setRebalance(after as RebalanceState);
 			setLog([...(nextLog as { entries: LogEntry[] }).entries]);
 			setLastRefreshed(Date.now());
@@ -281,12 +289,28 @@ export function BalancerPanel(props: {
 	};
 
 	const editMode = async () => {
-		const value = await pick<"compact" | "rolling">(copy.contextMode, [
+		const value = await pick<"compact" | "rolling" | "trim">(copy.contextMode, [
 			{ title: copy.compact, value: "compact" },
 			{ title: copy.rolling, value: "rolling" },
+			{ title: copy.trim, value: "trim" },
 		]);
 		if (value === undefined || value === contextMode().mode) return;
 		await run(() => client.setContextMode({ value }));
+	};
+
+	const editUnknownWindowMode = async () => {
+		const value = await pick<"auto" | "manual">(copy.unknownWindowMode, [
+			{ title: copy.unknownWindowBorrow, value: "auto" },
+			{ title: copy.unknownWindowManual, value: "manual" },
+		]);
+		if (value === undefined || value === unknownWindow().mode) return;
+		await run(() => client.setUnknownWindowMode({ mode: value }));
+	};
+
+	const editUnknownWindowSize = async () => {
+		await edit(copy.unknownWindowSize, unknownWindow().value, (value) =>
+			client.setUnknownWindowSize({ value }),
+		);
 	};
 
 	const sortModels = (models: { modelID: string; name: string }[]) =>
@@ -486,7 +510,7 @@ export function BalancerPanel(props: {
 			},
 			{
 				activate: () =>
-					void edit(copy.rebalance, rebalance().value, (value) =>
+					void edit(copy.checkEvery, rebalance().value, (value) =>
 						client.setRebalance({ value }),
 					),
 				id: "rebalance-length",
@@ -513,14 +537,32 @@ export function BalancerPanel(props: {
 				activate: () => void editMode(),
 				id: "mode",
 			},
-			{
+		];
+		// The rolling keep only applies in rolling mode; hiding it otherwise
+		// keeps it from reading as an active control. The stored value stays in
+		// state so switching back to rolling shows it again.
+		if (contextMode().mode === "rolling") {
+			list.push({
 				activate: () =>
 					void edit(copy.keep, contextMode().keep, (value) =>
 						client.setContextKeep({ value }),
 					),
 				id: "keep",
-			},
-		];
+			});
+		}
+		list.push({
+			activate: () => void editUnknownWindowMode(),
+			id: "unknown-window-mode",
+		});
+		// The manual size only applies in manual mode; hiding it in auto keeps
+		// it from reading as an active control. The stored value stays in state
+		// so switching to manual shows it again.
+		if (unknownWindow().mode === "manual") {
+			list.push({
+				activate: () => void editUnknownWindowSize(),
+				id: "unknown-window-size",
+			});
+		}
 		for (const row of providerEntries(accounts(), priority())) {
 			const { entry, account } = row;
 			const key = providerKey(entry.providerID, entry.alias);
@@ -881,11 +923,11 @@ export function BalancerPanel(props: {
 			</box>
 			<box id={itemID("rebalance-auto")}>
 				<text>{`${mark("rebalance-auto")} [${rebalance().auto ? "x" : " "}] ${
-					copy.rebalance
+					copy.checkEvery
 				}`}</text>
 			</box>
 			<box id={itemID("rebalance-length")}>
-				<text>{`${mark("rebalance-length")} ${copy.rebalance}: ${
+				<text>{`${mark("rebalance-length")} ${copy.checkEvery}: ${
 					rebalance().value || copy.builtIn
 				}${
 					// `lastRefreshed` ticks on every poll, so the countdown moves even
@@ -920,15 +962,35 @@ export function BalancerPanel(props: {
 					contextMode().mode
 				}`}</text>
 			</box>
-			<box id={itemID("keep")}>
-				<text>{`${mark("keep")} ${copy.keep}: ${
-					contextMode().keep || copy.builtIn
-				}${
-					contextKeepTokens(contextMode().keep) > 0
-						? ` (${formatTokens(contextKeepTokens(contextMode().keep))})`
-						: ""
+			<Show when={contextMode().mode === "rolling"}>
+				<box id={itemID("keep")}>
+					<text>{`${mark("keep")} ${copy.keep}: ${
+						contextMode().keep || copy.builtIn
+					}${
+						contextKeepTokens(contextMode().keep, cut()) > 0
+							? ` (${formatTokens(contextKeepTokens(contextMode().keep, cut()))})`
+							: ""
+					}`}</text>
+				</box>
+			</Show>
+			<box id={itemID("unknown-window-mode")}>
+				<text>{`${mark("unknown-window-mode")} ${copy.unknownWindowMode}: ${
+					unknownWindow().mode === "manual"
+						? copy.unknownWindowManual
+						: copy.unknownWindowBorrow
 				}`}</text>
 			</box>
+			<Show when={unknownWindow().mode === "manual"}>
+				<box id={itemID("unknown-window-size")}>
+					<text>{`${mark("unknown-window-size")} ${copy.unknownWindowSize}: ${
+						unknownWindow().value || copy.unset
+					}${
+						unknownWindowTokens(unknownWindow().value) > 0
+							? ` (${formatTokens(unknownWindowTokens(unknownWindow().value))})`
+							: ""
+					}`}</text>
+				</box>
+			</Show>
 			{/*
 			 * Nothing here for errors or for what is being served: the first
 			 * has no place on a panel that otherwise only reports, and the
@@ -1130,8 +1192,20 @@ export function BalancerPanel(props: {
 					contextLimit().value || copy.defaultValue
 				} · ${copy.cut} ${formatTokens(cut()) || "—"} · ${copy.buffer} ${
 					contextBuffer().value || copy.builtIn
-				} · ${copy.contextMode} ${contextMode().mode} · ${copy.keep} ${
-					contextMode().keep || copy.builtIn
+				} · ${copy.contextMode} ${contextMode().mode}${
+					contextMode().mode === "rolling"
+						? ` · ${copy.keep} ${contextMode().keep || copy.builtIn}`
+						: ""
+				} · ${copy.unknownWindowMode} ${
+					unknownWindow().mode === "manual"
+						? copy.unknownWindowManual
+						: copy.unknownWindowBorrow
+				}${
+					unknownWindow().mode === "manual"
+						? ` · ${copy.unknownWindowSize} ${
+								unknownWindow().value || copy.unset
+							}`
+						: ""
 				}`}</text>
 				<Show when={log().length > 0}>
 					<box id={itemID("diag:clear")}>

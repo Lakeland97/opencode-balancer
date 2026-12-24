@@ -123,11 +123,11 @@ export function createCompactionController(input: {
 			// Routing uses this so a failover never walks into a target whose
 			// window is smaller than the conversation already fills.
 			noteSessionTokens(input.db, sessionID, tokens);
-			if (readContextMode(input.db) === "rolling") {
-				// The context hook cuts the request on its way out; the watcher
-				// only keeps routing's size note current and never asks the host
-				// to compact. A manual compaction the user ran still clears the
-				// guard through its own started/ended events.
+			if (readContextMode(input.db) !== "compact") {
+				// In rolling and trim modes the context hook cuts the request on
+				// its way out; the watcher only keeps routing's size note current
+				// and never asks the host to compact. A manual compaction the user
+				// ran still clears the guard through its own started/ended events.
 				if (tokens < threshold) inFlight.delete(sessionID);
 				return false;
 			}
@@ -212,21 +212,28 @@ export async function registerCompaction({
 		resolve,
 	});
 
-	// In rolling mode the watcher never compacts: this hook is what makes room,
-	// cutting each primary request to the last kept tokens once it is over the
-	// same threshold the watcher would have compacted at. It is registered
+	// In rolling and trim modes the watcher never compacts: this hook is what
+	// makes room, cutting each primary request once it is over the same
+	// threshold the watcher would have compacted at — to the last kept tokens in
+	// rolling mode, or to the limit itself in trim mode. It is registered
 	// unconditionally and reads the mode per request, so switching modes takes
 	// effect without a reload.
-	const rolling = createRollingHook({ db, recordLog, resolve });
+	const rolling = createRollingHook({
+		db,
+		recordLog,
+		resolve,
+		sessionContext: (sessionID) => ctx.session.context({ sessionID }),
+	});
 	await ctx.session.hook("context", async (event) => {
 		try {
 			await rolling(event);
 		} catch (error) {
 			// A balancer fault must not break the user's request; leave the
 			// conversation as the host loaded it and say what went wrong.
+			const prefix = readContextMode(db) === "trim" ? "trim" : "rolling";
 			recordLog(
 				"error",
-				`rolling check failed: ${
+				`${prefix} check failed: ${
 					error instanceof Error ? error.message : String(error)
 				}`,
 			);

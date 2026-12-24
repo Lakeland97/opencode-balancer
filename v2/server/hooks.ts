@@ -27,6 +27,7 @@ import {
 } from "./connectors";
 import { recordLog } from "./log";
 import { noteModelUnavailable } from "./model-availability";
+import { type ScanResult, scanLimitedCredentials } from "./probe";
 import { promptTokensFrom, summaryPromptTokensFrom } from "./prompt-size";
 import { internetReachable } from "./reachability";
 import {
@@ -42,20 +43,21 @@ import {
 	retryAfterMs,
 } from "./request-state";
 import {
-	clearRebalanceSince,
+	clearCheckSince,
 	forgetServed,
 	forgetSessionTokens,
+	nextCheckDue,
 	nextRebalanceDue,
 	noteAnswered,
 	noteIdle,
 	noteServed,
 	noteSessionRow,
 	noteSessionTokens,
-	readRebalanceSince,
+	readCheckSince,
 	servedFor,
 	sessionRows,
 	sessionTokens,
-	writeRebalanceSince,
+	writeCheckSince,
 } from "./route-memory";
 import {
 	type ChosenRoute,
@@ -66,12 +68,8 @@ import {
 	hasAlternativeRoute,
 	rewriteModel,
 } from "./routing";
-import {
-	enabledAccounts,
-	hasAlternativeAccount,
-	selectHealthyAccount,
-} from "./selection";
-import { takeUsePin, type UsePin, usePinFor, writeUsePin } from "./use-pin";
+import { hasAlternativeAccount, selectHealthyAccount } from "./selection";
+import { takeUsePin, usePinFor } from "./use-pin";
 import { mapVariant, rewriteVariant } from "./variants";
 
 /**
@@ -848,35 +846,92 @@ function recordTarget(db: Database, sessionID: string, target: SessionTarget) {
 const announced = new Map<string, { alias: string; providerID: string }>();
 
 /**
- * Re-check a row from the head of its order once the window has elapsed.
- *
- * Unlike an idle timer, this clock is not restamped by ordinary requests: a
- * conversation that keeps talking must still give a cheaper target at the head
- * a chance to serve again. The check is lazy — it runs on the next request —
- * and costs nothing when the head is still parked, because the router skips a
- * parked credential without sending to it.
- *
- * Returns true when the row started over, so the caller ignores the pin for this
- * one decision.
+ * Drop the routing memory of every row a recovered credential can serve, so
+ * the next route starts from the head of the order and can pick it first.
  */
-function rebalanceIfDue(db: Database, familyKey: string) {
-	const window = rebalanceAfterMs(db);
-	if (window <= 0) return false;
-	const since = readRebalanceSince(db, familyKey);
-	if (since === undefined) {
-		writeRebalanceSince(db, familyKey, now());
-		return false;
+function resetRoutesForFamilies(db: Database, familyKeys: Iterable<string>) {
+	for (const key of familyKeys) {
+		trailsByRow.delete(key);
+		pinnedByRow.delete(key);
+		announced.delete(key);
+		// The served note is written through to the store; leaving it would steer
+		// the next route back to the target the row used before the credential
+		// recovered.
+		forgetServed(db, key);
 	}
-	if (now() - since < window) return false;
-	trailsByRow.delete(familyKey);
-	announced.delete(familyKey);
-	pinnedByRow.delete(familyKey);
-	writeRebalanceSince(db, familyKey, now());
-	recordLog(
-		"route",
-		`${familyKey}: rebalanced after ${formatDuration(window)}; checking the head of the order`,
-	);
-	return true;
+}
+
+let scanInFlight: Promise<ScanResult> | undefined;
+
+/**
+ * Probe limited credentials once the check interval has elapsed.
+ *
+ * The check is lazy: it runs on the next balancer request rather than on a
+ * background timer, matching how the window before it reached the request path
+ * and leaving no timer to tear down when the plugin unloads. The first route
+ * seeds the clock and does not probe; later requests wait for a full interval.
+ * While the interval is off (`0`) nothing is probed.
+ *
+ * The scanner does the network work: every credential still marked limited gets
+ * one tiny completion request. A valid answer clears its park and drops the
+ * trail and pin of every row it can serve, so this request routes from the
+ * first responder. A failure leaves the row parked and the current target in
+ * place. Concurrent requests share one scan.
+ */
+export async function checkLimitedIfDue(input: {
+	ctx: Context;
+	db: Database;
+	fetch?: typeof fetch;
+}): Promise<ScanResult | undefined> {
+	const { ctx, db } = input;
+	const window = rebalanceAfterMs(db);
+	if (window <= 0) return undefined;
+	const since = readCheckSince(db);
+	if (since === undefined) {
+		writeCheckSince(db, now());
+		return undefined;
+	}
+	if (now() - since < window) return undefined;
+	if (!scanInFlight) {
+		scanInFlight = (async () => {
+			let result: ScanResult;
+			try {
+				result = await scanLimitedCredentials({
+					ctx,
+					db,
+					fetch: input.fetch,
+				});
+			} catch (error) {
+				// A check must never take a routed request down. The scanner keeps
+				// per-credential failures itself; this is the last guard.
+				recordLog(
+					"error",
+					`limited credential check failed: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+				result = {
+					cleared: [],
+					families: [],
+					outcomes: [],
+					probed: 0,
+					skipped: 0,
+				};
+			}
+			resetRoutesForFamilies(db, result.families);
+			writeCheckSince(db, now());
+			if (result.probed > 0) {
+				recordLog(
+					"route",
+					`checked ${result.probed} limited credential${result.probed === 1 ? "" : "s"} after ${formatDuration(window)}; cleared ${result.cleared.length}`,
+				);
+			}
+			return result;
+		})().finally(() => {
+			scanInFlight = undefined;
+		});
+	}
+	return scanInFlight;
 }
 
 /**
@@ -887,9 +942,9 @@ function rebalanceIfDue(db: Database, familyKey: string) {
  * describe a world that no longer exists. Dropping them makes the next request
  * re-derive its route from the order as it now stands, which is what lets a
  * picked credential actually serve instead of waiting behind the one this
- * session last answered on. Every row's re-check clock is dropped too, so the
- * next check is a full window from now rather than one inherited from the order
- * that just stopped existing.
+ * session last answered on. The check clock is dropped too, so the next check
+ * is a full interval from now rather than one inherited from the order that
+ * just stopped existing.
  *
  * The per-provider slots stay. They are what a failure is charged to, and the
  * order they name is still the right one. The recorded targets stay too: they
@@ -901,10 +956,10 @@ export function forgetRoutingMemory(db?: Database) {
 	announced.clear();
 	boundRoutes.clear();
 	pendingAttempts.clear();
-	// A changed order starts every row's clock again; leaving the old starts
-	// would make a row re-check immediately because a previous chain's window
-	// happened to be nearly over.
-	if (db) clearRebalanceSince(db);
+	// A changed order starts the check clock again; leaving the old start would
+	// make a check run immediately because a previous chain's interval happened
+	// to be nearly over.
+	if (db) clearCheckSince(db);
 	for (const key of [...bySession.keys()]) {
 		if (isRoutedSlot(key)) bySession.delete(key);
 	}
@@ -1019,22 +1074,27 @@ function recordHandedOver(input: {
 }
 
 /**
- * When a row would next check the head of its order, in epoch milliseconds, or
+ * When the next check of limited credentials is due, in epoch milliseconds, or
  * `undefined` when nothing is counting down.
  *
- * The clock is per row, so different rows come due at different moments. The
- * soonest one is what a single note can honestly say: it is the moment the next
- * request would give the cheaper end of the order another chance. A window
- * switched off has no such moment; a row that has not routed yet has no clock.
+ * The clock is persisted, so the countdown survives a reload and does not move
+ * every time a request is routed. A check already due has no future moment to
+ * show: it runs on the next balancer request and moves the clock then. An
+ * interval switched off has no such moment; a balancer that has not routed yet
+ * has no clock.
  */
-export function nextRebalanceAt(db: Database, at: number = now()) {
+export function nextCheckAt(db: Database, at: number = now()) {
 	const window = rebalanceAfterMs(db);
 	if (window <= 0) return undefined;
-	// The clock is persisted per row, so the countdown survives a reload and does
-	// not move every time the row answers — which is what made the old idle
-	// window impossible to reach during a live conversation.
+	if (readCheckSince(db) !== undefined) return nextCheckDue(db, window, at);
+	// A store written before the clock became one global check may still carry
+	// the old per-row starts; report their soonest until the next check writes
+	// the new clock.
 	return nextRebalanceDue(db, window, at);
 }
+
+/** The name the RPC contract and older callers use for the same clock. */
+export const nextRebalanceAt = nextCheckAt;
 
 /**
  * Tell the conversation, once, why this row cannot be served.
@@ -1163,31 +1223,32 @@ function chooseStickyRoute(input: {
 	// handed to it: the provider would reject the whole request, which reads as
 	// a failure of the account when it is really the row's own target choice.
 	const minContext = sessionTokens(db, sessionID);
-	// The window is periodic, not idle: a conversation that keeps talking must
-	// still check whether a cheaper target at the head has recovered. The check
-	// is lazy, so it runs on this request rather than on a timer.
-	// A pick made with `use` heads the row: it is the trail's start, so the
-	// note from an earlier answer must not steer the first request away from it.
-	const picked = usePinFor(db) !== undefined;
-	const rebalanced = rebalanceIfDue(db, family.key);
+	// The periodic check ran before this route was chosen; a credential it
+	// cleared has already had its row's trail and pin dropped by the hook.
+	// A pick made with `use` heads the row it names: it is the trail's start,
+	// so the note from an earlier answer must not steer the first request away
+	// from it. A pick naming a provider this row does not hold belongs to
+	// another row and must not discard this row's sticky memory.
+	const pin = usePinFor(db);
+	const picked =
+		pin !== undefined &&
+		family.targets.some((target) => target.providerID === pin.providerID);
 	const tried = triedFor(family.key);
 	// The row's own note is the same fact the map holds, written down. A reload
 	// empties the map, and a row that then restarted at the head of the order
 	// moved off a provider that was still serving it — the panel said one thing
 	// and routing did another. Reading the note keeps the row sticky across
 	// reloads, and it only moves when the pinned provider cannot serve the row.
-	// A row that just rebalanced, or that the user has picked a head for, skips
-	// both: the pick and the head check are the point.
-	const noted = rebalanced || picked ? undefined : servedFor(db, family.key);
+	// A row the user has picked a head for skips both: the pick is the point.
+	const noted = picked ? undefined : servedFor(db, family.key);
 	const remembered:
 		| { providerID: string; alias: string; at: number }
-		| undefined =
-		rebalanced || picked
-			? undefined
-			: (pinnedByRow.get(family.key) ??
-				(noted?.alias
-					? { alias: noted.alias, at: noted.at, providerID: noted.providerID }
-					: undefined));
+		| undefined = picked
+		? undefined
+		: (pinnedByRow.get(family.key) ??
+			(noted?.alias
+				? { alias: noted.alias, at: noted.at, providerID: noted.providerID }
+				: undefined));
 	const pinned =
 		remembered && fresh(remembered)
 			? {
@@ -1218,70 +1279,29 @@ function chooseStickyRoute(input: {
 }
 
 /**
- * Spend the pick, but only on the request it was made for.
+ * Settle the pick for a primary request on a row that names its provider.
  *
- * The pick is one-shot and shared: it is one instruction about one model, and
- * the next primary request for *any* row used to consume it. A title or a second
- * conversation on another model could therefore swallow a pick before the model
- * it named was ever asked, and the button then looked like it had done nothing —
- * the row went on serving where it had been, with no record of why.
+ * The pick is one-shot and aimed at a provider: whichever row names that
+ * provider owns the handover. Once such a row makes a request, the pick has
+ * been answered even when the request cannot start on it. The target may be
+ * unavailable, the conversation may be too large for its window, its model may
+ * be marked as refused, every credential may be switched off or parked, or a
+ * free-only credential may have no free spelling to use. The row then routes
+ * elsewhere — or nowhere — and the pick is spent rather than held or restored:
+ * keeping it would leave `pending` set forever while no request can ever start
+ * on it, and the handover would never complete.
  *
- * So a request spends it only when it either started on the picked provider or
- * could not run there. "Could not" is the whole row: the pick names a provider
- * that is not one of this row's targets, or every credential on it is switched
- * off, parked, or marked as refusing this exact model. In that case the request
- * has already moved past the pick in the usual way, and holding it would only
- * let it surprise a later row.
- *
- * The route the request actually took is passed in, not the row's head: a pick
- * for a row whose window is too small for the conversation was walked past, and
- * that is a request the pick did cover.
+ * A row that does not name the picked provider is another row's request and
+ * leaves the pin untouched for the row it belongs to. Side calls never come
+ * here.
  */
-function consumePick(
-	db: Database,
-	family: ModelFamily,
-	served?: string,
-): boolean {
+function consumePick(db: Database, family: ModelFamily) {
 	const pin = usePinFor(db);
-	if (!pin) return true;
-	// The provider is not one of this row's targets at all, or every credential
-	// on it is switched off: the request has already moved past the pick, and
-	// holding it would only let it surprise a later row.
-	const route = family.targets.find(
-		(target) => target.providerID === pin.providerID,
-	);
-	const accounts = enabledAccounts(db, pin.providerID);
-	// A credential the provider has actually refused has answered the pick, even
-	// though it stays enabled: a spent balance and a revoked key both read as
-	// "can serve" until something tries. Holding the pick through that left the
-	// row saying `pending` for days — the request walked past the parked
-	// credential every turn, and the pick was restored every turn, so the pin
-	// never cleared and no handoff ever happened.
-	const parked = accounts.some((account) => account.rateLimitedUntil != null);
-	if (
-		route === undefined ||
-		route.available === false ||
-		accounts.length === 0 ||
-		parked
-	) {
-		takeUsePin(db);
-		return false;
+	if (!pin) return;
+	if (!family.targets.some((target) => target.providerID === pin.providerID)) {
+		return;
 	}
-	// It belongs to this row and the credential can serve, so the pick is only
-	// spent by a request that actually started there. This one went elsewhere —
-	// the conversation was too large for it, or a park pushed it down the row —
-	// and the pick stays for the request it was meant for.
-	if (served !== pin.providerID) return true;
 	takeUsePin(db);
-	return true;
-}
-
-/**
- * Give a pick back after a request that never left: the walk it started failed
- * before any provider answered, so the instruction has not been carried out.
- */
-function restorePick(db: Database, pin: UsePin) {
-	writeUsePin(db, pin.providerID, pin.alias, pin.at);
 }
 
 /**
@@ -1430,6 +1450,10 @@ export async function registerHooks({
 		if (event.model.providerID !== BALANCER_PROVIDER_ID) return;
 		const family = await familyFor(ctx, db, event.model.id);
 		if (!family) return;
+		// Lazy trigger for the periodic check: the first balancer request after
+		// the interval probes limited credentials before this request routes, so
+		// a recovered credential can serve it right away.
+		await checkLimitedIfDue({ ctx, db });
 		const kind = String(event.kind);
 		const side = SIDE_KINDS.has(kind);
 		// The same route the request hook will pick, so the URL and credential
@@ -1441,29 +1465,14 @@ export async function registerHooks({
 					family,
 					sessionID: event.sessionID,
 				});
-		// The pick is for exactly this request. Consuming it after selection lets
-		// the first attempt start on it, while the failover retries that follow a
-		// refusal walk the row's own order from its true head.
-		// A pick this row cannot start on is spent here and the request moves on
-		// to the row's best target; one this row holds is only spent by starting
-		// on it.
-		// Which request the pick was for, so a pick that could not be spent is
-		// left for the next one rather than ending up in a request that served
-		// nothing.
-		const pickBefore = side ? undefined : usePinFor(db);
-		// A pick for a provider this row does not hold is not this row's to
-		// spend: the row it belongs to is the one that serves it.
-		const holdsPick =
-			pickBefore === undefined ||
-			family.targets.some(
-				(target) =>
-					target.providerID === pickBefore.providerID &&
-					target.available !== false,
-			);
-		const pickStands =
-			side || (holdsPick && consumePick(db, family, chosen?.route.providerID));
+		// The pick is settled after selection, so the first attempt can start on
+		// it while the failover retries that follow a refusal walk the row's own
+		// order from its true head. A row that names the picked provider settles
+		// it whether the request started there or walked past it because the
+		// target was unavailable or could not hold the conversation; a pick for
+		// another row is left untouched for that row. A side call never spends it.
+		if (!side) consumePick(db, family);
 		if (!chosen) {
-			if (pickStands && pickBefore) restorePick(db, pickBefore);
 			// Nothing in the row is healthy. Leaving the call pointed at the stub
 			// is not a quiet failure: `balancer.invalid` does not resolve, so the
 			// host reports a network error and re-sends four times, which is
@@ -1471,8 +1480,7 @@ export async function registerHooks({
 			// credential — a park and a model mark are this plugin's guesses — so
 			// the provider answers in its own words and the session gets one
 			// real error instead of five it cannot act on.
-			const lastChance =
-				side || !pickStands ? undefined : chooseRouteAtAnyCost(db, family);
+			const lastChance = side ? undefined : chooseRouteAtAnyCost(db, family);
 			if (!lastChance) {
 				// Every credential is switched off by hand: there is nowhere to
 				// send this. Say what is wrong in the conversation itself.
@@ -1522,6 +1530,7 @@ export async function registerHooks({
 			// covers the case where that hook did not run.
 			const family = await familyFor(ctx, db, event.model.id);
 			if (!family) return;
+			await checkLimitedIfDue({ ctx, db });
 
 			const kind = String(event.kind);
 			const side = SIDE_KINDS.has(kind);

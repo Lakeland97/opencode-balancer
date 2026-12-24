@@ -106,10 +106,10 @@ export type RollingRequest = {
 };
 
 /**
- * What a request costs before it is sent: the system prompt, every tool's
- * name, description and schema, and the conversation itself.
+ * What a request costs before its conversation is counted: the system prompt,
+ * and every tool's name, description and schema.
  */
-export function estimateRequestTokens(input: RollingRequest): number {
+export function estimateOverheadTokens(input: RollingRequest): number {
 	let total = 0;
 	for (const part of input.system ?? []) {
 		if (isRecord(part)) total += textTokens(part.text);
@@ -121,13 +121,110 @@ export function estimateRequestTokens(input: RollingRequest): number {
 		const schema = JSON.stringify(tool?.input) ?? "";
 		total += textTokens(`${name}${description}${schema}`);
 	}
+	return total;
+}
+
+/**
+ * What a request costs before it is sent: the system prompt, every tool's
+ * name, description and schema, and the conversation itself.
+ */
+export function estimateRequestTokens(input: RollingRequest): number {
+	let total = estimateOverheadTokens(input);
 	for (const message of input.messages ?? []) {
 		total += estimateMessageTokens(message);
 	}
 	return total;
 }
 
-export type RollingMessage = { role?: unknown; content?: unknown };
+export type RollingMessage = {
+	id?: unknown;
+	role?: unknown;
+	content?: unknown;
+};
+
+/** One active session message as OpenCode reports it after the last compaction. */
+export type ActiveContextMessage = {
+	error?: unknown;
+	id?: unknown;
+	model?: { providerID?: unknown };
+	tokens?: unknown;
+	type?: unknown;
+};
+
+function tokenPart(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? value
+		: 0;
+}
+
+/**
+ * The context a completed assistant step actually filled, the way OpenCode
+ * measures it: prompt tokens, cached prompt tokens, and the output and
+ * reasoning it generated. That is the same sum the host uses when deciding
+ * whether a conversation has reached its compaction trigger.
+ */
+export function measuredPromptTokens(tokens: unknown): number | undefined {
+	if (!isRecord(tokens)) return undefined;
+	const cache = isRecord(tokens.cache) ? tokens.cache : undefined;
+	const prompt =
+		tokenPart(tokens.input) + tokenPart(cache?.read) + tokenPart(cache?.write);
+	if (prompt <= 0) return undefined;
+	return prompt + tokenPart(tokens.output) + tokenPart(tokens.reasoning);
+}
+
+/**
+ * OpenCode's own context size for a request: the last completed assistant
+ * step's measured prompt, plus the host-style estimate of only the messages
+ * added after that step. The measured prompt already reflects what was really
+ * on the wire, so stale stored content no longer being sent is not counted.
+ *
+ * Undefined when no usable measured step exists (or its message is not in the
+ * request); callers then fall back to estimating the whole request.
+ */
+export function measuredRequestTokens(
+	event: {
+		model?: { providerID?: unknown };
+		messages?: readonly RollingMessage[];
+	},
+	active: readonly ActiveContextMessage[] | undefined,
+): number | undefined {
+	if (!active || active.length === 0) return undefined;
+	const providerID = event.model?.providerID;
+	let measured: ActiveContextMessage | undefined;
+	let prompt = 0;
+	for (let index = active.length - 1; index >= 0; index -= 1) {
+		const message = active[index];
+		if (!isRecord(message)) continue;
+		if (message.type !== "assistant" || message.error !== undefined) continue;
+		const model = isRecord(message.model) ? message.model : undefined;
+		if (providerID !== undefined && model?.providerID !== providerID) {
+			continue;
+		}
+		const value = measuredPromptTokens(message.tokens);
+		if (value === undefined) continue;
+		measured = message;
+		prompt = value;
+		break;
+	}
+	if (!measured || typeof measured.id !== "string" || measured.id === "") {
+		return undefined;
+	}
+	const messages = event.messages ?? [];
+	let at = -1;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = messages[index];
+		if (message?.id === measured.id && message.role === "assistant") {
+			at = index;
+			break;
+		}
+	}
+	if (at < 0) return undefined;
+	let estimate = 0;
+	for (let index = at + 1; index < messages.length; index += 1) {
+		estimate += estimateMessageTokens(messages[index]);
+	}
+	return prompt + estimate;
+}
 
 export type RollingFitted<T> = {
 	/** How many messages were removed from the head. */
@@ -166,12 +263,15 @@ function turnStart(message: unknown): boolean {
  * or undefined when it already fits or no safe cut exists.
  *
  * The walk starts at the newest message and keeps adding older ones while the
- * suffix stays within the keep. That raw cut is then snapped forward to the
- * next user-message boundary, so a kept suffix never opens with an assistant
- * reply or a tool result whose call was dropped. When the cut falls inside the
- * newest turn there is no later boundary to snap to, so that turn is kept
- * whole even if it alone exceeds the keep: there is nothing to answer without
- * it, and its tool calls and results cannot be split.
+ * suffix stays within the keep. That raw cut is then snapped back to the user
+ * message that opened the turn it landed in, so a kept suffix never opens with
+ * an assistant reply or a tool result whose call was dropped, and a turn that
+ * crosses the keep is kept whole rather than discarding the previous exchange.
+ * When that crossing turn is the very first turn there is nothing before it to
+ * drop, so the cut moves forward to the next user turn instead. When the cut
+ * falls inside the newest turn there is no later boundary to snap to, so that
+ * turn is kept whole even if it alone exceeds the keep: there is nothing to
+ * answer without it, and its tool calls and results cannot be split.
  */
 export function rollMessages<T extends RollingMessage>(
 	messages: readonly T[],
@@ -181,40 +281,43 @@ export function rollMessages<T extends RollingMessage>(
 	if (!Array.isArray(messages) || messages.length < 2) return undefined;
 
 	const sizes = messages.map((message) => estimateMessageTokens(message));
-	let start = messages.length;
-	let acc = 0;
-	while (start > 0) {
-		const next = acc + (sizes[start - 1] ?? 0);
-		if (next > keepTokens) break;
-		acc = next;
-		start -= 1;
+	const suffix = new Array<number>(messages.length + 1).fill(0);
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		suffix[index] = (suffix[index + 1] ?? 0) + (sizes[index] ?? 0);
 	}
 	// The whole conversation already fits the keep; nothing needs to go.
-	if (start === 0) return undefined;
+	if ((suffix[0] ?? 0) <= keepTokens) return undefined;
 
+	const turns: number[] = [];
+	for (let index = 0; index < messages.length; index += 1) {
+		if (turnStart(messages[index])) turns.push(index);
+	}
+	if (turns.length === 0) return undefined;
+
+	// The newest turn whose suffix reaches the keep is the turn crossing the
+	// boundary. Keeping it whole keeps the previous exchange instead of dropping
+	// everything between the newest user message and the raw token cut.
 	let cut = -1;
-	for (let index = start; index < messages.length; index += 1) {
-		if (turnStart(messages[index])) {
-			cut = index;
+	for (let turn = turns.length - 1; turn >= 0; turn -= 1) {
+		const start = turns[turn] ?? 0;
+		if ((suffix[start] ?? 0) >= keepTokens) {
+			cut = start;
 			break;
 		}
 	}
-	if (cut === -1) {
-		for (let index = start - 1; index >= 0; index -= 1) {
-			if (turnStart(messages[index])) {
-				cut = index;
-				break;
-			}
-		}
+	// Leading non-turn messages alone filled the keep; the first user turn is
+	// the only safe place to open the kept suffix.
+	if (cut === -1) cut = turns[0] ?? -1;
+	// The crossing turn is the head of the conversation: keeping it whole would
+	// drop nothing, so move forward to a later turn the window can actually trim.
+	if (cut <= 0) {
+		cut = turns.find((start) => start > 0) ?? -1;
 	}
 	// No user turn at all, or the only turn starts at the head: there is
 	// nothing this window can safely drop.
 	if (cut <= 0) return undefined;
 
-	let keptTokens = 0;
-	for (let index = cut; index < messages.length; index += 1) {
-		keptTokens += sizes[index] ?? 0;
-	}
+	const keptTokens = suffix[cut] ?? 0;
 	return {
 		dropped: cut,
 		keptTokens,

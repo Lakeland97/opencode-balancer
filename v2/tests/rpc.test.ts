@@ -59,6 +59,8 @@ describe("contract", () => {
 		await rpc.list({});
 		await rpc.priority({});
 		await rpc.contextLimit({});
+		await rpc.contextMode({});
+		await rpc.unknownWindow({});
 		await rpc.rebalance({});
 	});
 });
@@ -301,12 +303,19 @@ describe("chain rpc", () => {
 		const rpc = await handlers(db);
 
 		const listed = (await rpc.priority({})) as {
-			entries: { alias: string; providerID: string; position: number }[];
+			entries: {
+				alias: string;
+				assumeWindows?: boolean;
+				providerID: string;
+				position: number;
+			}[];
 		};
 		expect(
 			listed.entries.map((row) => `${row.providerID}/${row.alias}`),
 		).toEqual(["p1/a", "p2/a", "p1/b"]);
 		expect(listed.entries.map((row) => row.position)).toEqual([0, 1, 2]);
+		// Window borrowing is a global setting now, not a provider row switch.
+		expect(listed.entries.every((row) => !("assumeWindows" in row))).toBe(true);
 	});
 
 	test("the switches apply to one credential, not its provider", async () => {
@@ -763,10 +772,17 @@ describe("context limit rpc", () => {
 			ok: boolean;
 		};
 		expect(badMode.ok).toBe(false);
-		expect(badMode.message.length).toBeGreaterThan(0);
+		expect(badMode.message).toContain("trim");
 		expect(((await rpc.contextMode({})) as { mode: string }).mode).toBe(
 			"rolling",
 		);
+
+		const trim = (await rpc.setContextMode({ value: "trim" })) as {
+			ok: boolean;
+		};
+		expect(trim.ok).toBe(true);
+		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "trim" });
+		await rpc.setContextMode({ value: "rolling" });
 
 		const keep = (await rpc.setContextKeep({ value: "20" })) as {
 			ok: boolean;
@@ -774,18 +790,69 @@ describe("context limit rpc", () => {
 		expect(keep.ok).toBe(true);
 		expect(await rpc.contextMode({})).toEqual({ keep: "20", mode: "rolling" });
 
-		// A share has no base to be a share of in a keep, so it is refused and
-		// leaves the stored value alone.
-		const badKeep = (await rpc.setContextKeep({ value: "10%" })) as {
+		const sharedKeep = (await rpc.setContextKeep({ value: "10%" })) as {
+			ok: boolean;
+		};
+		expect(sharedKeep.ok).toBe(true);
+		expect(await rpc.contextMode({})).toEqual({ keep: "10%", mode: "rolling" });
+
+		// A malformed keep is refused and leaves the stored value alone.
+		const badKeep = (await rpc.setContextKeep({ value: "10%%" })) as {
 			message: string;
 			ok: boolean;
 		};
 		expect(badKeep.ok).toBe(false);
 		expect(badKeep.message.length).toBeGreaterThan(0);
-		expect(await rpc.contextMode({})).toEqual({ keep: "20", mode: "rolling" });
+		expect(await rpc.contextMode({})).toEqual({ keep: "10%", mode: "rolling" });
 
 		await rpc.setContextKeep({ value: "" });
 		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "rolling" });
+	});
+	test("the global unknown window round-trips and refuses bad values", async () => {
+		const rpc = await handlers(freshDb());
+		expect(await rpc.unknownWindow({})).toEqual({ mode: "auto", value: "" });
+
+		const manual = (await rpc.setUnknownWindowMode({ mode: "manual" })) as {
+			ok: boolean;
+		};
+		expect(manual.ok).toBe(true);
+		expect(await rpc.unknownWindow({})).toEqual({
+			mode: "manual",
+			value: "",
+		});
+
+		const size = (await rpc.setUnknownWindowSize({ value: "200" })) as {
+			ok: boolean;
+		};
+		expect(size.ok).toBe(true);
+		expect(await rpc.unknownWindow({})).toEqual({
+			mode: "manual",
+			value: "200",
+		});
+
+		const badMode = (await rpc.setUnknownWindowMode({
+			mode: "sometimes",
+		})) as { message: string; ok: boolean };
+		expect(badMode.ok).toBe(false);
+		expect(badMode.message.length).toBeGreaterThan(0);
+
+		const badSize = (await rpc.setUnknownWindowSize({
+			value: "10%",
+		})) as { message: string; ok: boolean };
+		expect(badSize.ok).toBe(false);
+		expect(badSize.message.length).toBeGreaterThan(0);
+		expect(await rpc.unknownWindow({})).toEqual({
+			mode: "manual",
+			value: "200",
+		});
+
+		await rpc.setUnknownWindowMode({ mode: "auto" });
+		expect(await rpc.unknownWindow({})).toEqual({
+			mode: "auto",
+			value: "200",
+		});
+		await rpc.setUnknownWindowSize({ value: "" });
+		expect(await rpc.unknownWindow({})).toEqual({ mode: "auto", value: "" });
 	});
 	test("a model's own size is accepted and kept as typed", async () => {
 		const rpc = await handlers(freshDb());
@@ -823,8 +890,8 @@ describe("context limit rpc", () => {
 	});
 });
 
-describe("rebalance rpc", () => {
-	test("the window reads as unset and switched on until it is typed", async () => {
+describe("check-every rpc (rebalance method)", () => {
+	test("the interval reads as unset and switched on until it is typed", async () => {
 		const rpc = await handlers(freshDb());
 		// On until it is turned off, so an install that never touched the field
 		// keeps the behaviour it had before the switch existed.
@@ -834,7 +901,7 @@ describe("rebalance rpc", () => {
 		expect(set.ok).toBe(true);
 		expect(await rpc.rebalance({})).toMatchObject({ auto: true, value: "2h" });
 
-		// Clearing the field puts the built-in window back, so the panel's
+		// Clearing the field puts the built-in interval back, so the panel's
 		// placeholder is what describes the behaviour again.
 		await rpc.setRebalance({ value: "" });
 		expect(await rpc.rebalance({})).toMatchObject({ auto: true, value: "" });
@@ -849,7 +916,7 @@ describe("rebalance rpc", () => {
 			ok: boolean;
 		};
 		expect(off.ok).toBe(true);
-		expect(off.message).toContain("change to the order");
+		expect(off.message).toContain("no longer checked");
 		// The length is still reported with the switch off: that is what the
 		// field shows and what turning the switch back on would restore.
 		expect(await rpc.rebalance({})).toMatchObject({
@@ -871,8 +938,8 @@ describe("rebalance rpc", () => {
 		await rpc.setRebalance({ value: "0" });
 		expect(await rpc.rebalance({})).toMatchObject({ auto: false, value: "0" });
 
-		// A positive length is the window being switched back on: the field and
-		// the switch must not be able to say different things about the same row.
+		// A positive length turns the check back on: the field and the switch
+		// must not be able to say different things about the same setting.
 		for (const value of ["2h", "never", "off", "90m"]) {
 			await rpc.setRebalance({ value });
 			const shut = value === "never" || value === "off";
@@ -883,11 +950,11 @@ describe("rebalance rpc", () => {
 		}
 	});
 
-	test("switching on over a stored zero brings the built-in window back", async () => {
+	test("switching on over a stored zero brings the built-in interval back", async () => {
 		const rpc = await handlers(freshDb());
 		await rpc.setRebalance({ value: "0" });
 
-		// On with the window still shut would be a switch that does nothing, so
+		// On with the check still off would be a switch that does nothing, so
 		// the zero is cleared and the default comes back.
 		const on = (await rpc.setRebalanceAuto({ enabled: true })) as {
 			message: string;
@@ -913,14 +980,14 @@ describe("rebalance rpc", () => {
 		expect(await rpc.rebalance({})).toMatchObject({ auto: true, value: "90m" });
 	});
 
-	test("switching the window off says so, in words that match", async () => {
+	test("switching the check off says so, in words that match", async () => {
 		const rpc = await handlers(freshDb());
 		const off = (await rpc.setRebalance({ value: "0" })) as {
 			message: string;
 			ok: boolean;
 		};
 		expect(off.ok).toBe(true);
-		expect(off.message).toContain("change to the order");
+		expect(off.message).toContain("no longer checked");
 		expect(await rpc.rebalance({})).toMatchObject({ auto: false, value: "0" });
 	});
 });

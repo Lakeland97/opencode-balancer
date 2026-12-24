@@ -57,9 +57,12 @@ function parseLimit(value) {
 }
 
 function parseContextKeep(value) {
+	return parseSizeOrShare(value, "rolling keep");
+}
+
+function parseUnknownWindow(value) {
 	const trimmed = value.trim();
 	if (trimmed === "") return { ok: true, size: undefined };
-
 	const tokens = /^(\d+(?:\.\d+)?)([km])?$/i.exec(trimmed);
 	if (tokens) {
 		const unit = tokens[2] ? tokens[2].toLowerCase() : "k";
@@ -69,11 +72,15 @@ function parseContextKeep(value) {
 			return { ok: true, size: { tokens: count } };
 		}
 	}
-
 	return {
-		message: `"${value}" is not a rolling keep: give a size in thousands, like 15 for 15k.`,
+		message: `"${value}" is not an unpublished window size: give a size in thousands, like 20 for 20k, or with a k or m suffix.`,
 		ok: false,
 	};
+}
+
+function unknownWindowTokens(value) {
+	const parsed = parseUnknownWindow(value);
+	return parsed.ok && parsed.size ? parsed.size.tokens : 0;
 }
 
 function measure(size, base) {
@@ -150,9 +157,12 @@ function bufferTokens(value) {
 		: 0;
 }
 
-function contextKeepTokens(value) {
+function contextKeepTokens(value, limitTokens) {
 	const parsed = parseContextKeep(value);
-	return parsed.ok && parsed.size ? parsed.size.tokens : 0;
+	if (!parsed.ok || !parsed.size) return 0;
+	if ("tokens" in parsed.size) return parsed.size.tokens;
+	if (typeof limitTokens !== "number" || limitTokens <= 0) return 0;
+	return measure(parsed.size, limitTokens);
 }
 
 module.exports = {
@@ -161,4 +171,6 @@ module.exports = {
 	cutFor,
 	formatTokens,
 	MAX_PERCENT,
+	parseUnknownWindow,
+	unknownWindowTokens,
 };

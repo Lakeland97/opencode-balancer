@@ -11,6 +11,7 @@ const {
 	contextKeepTokens,
 	cutFor,
 	formatTokens,
+	unknownWindowTokens,
 } = require("./context.js");
 const { credentialDetail, routeMarkers } = require("./format.js");
 const { groupByBrand } = require("./models.js");
@@ -62,7 +63,6 @@ function sameProviders(left, right) {
 		return (
 			other !== undefined &&
 			entry.alias === other.alias &&
-			entry.assumeWindows === other.assumeWindows &&
 			entry.enabled === other.enabled &&
 			entry.freeOnly === other.freeOnly &&
 			entry.name === other.name &&
@@ -114,6 +114,8 @@ module.exports = plugin.defineWindow((ctx) => {
 		rebalance: "",
 		rebalanceAuto: true,
 		rebalanceNextAt: 0,
+		unknownWindowMode: "auto",
+		unknownWindowSize: "",
 		visibleAt: 0,
 		wasActive: false,
 	};
@@ -123,6 +125,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		keep: ctx.CreateEditor(""),
 		limit: ctx.CreateEditor(""),
 		rebalance: ctx.CreateEditor(""),
+		unknownSize: ctx.CreateEditor(""),
 	};
 	const limitEditors = new Map();
 	let syncing = false;
@@ -208,6 +211,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			setEditor(editors.buffer, state.buffer);
 			setEditor(editors.keep, state.contextKeep);
 			setEditor(editors.rebalance, state.rebalance);
+			setEditor(editors.unknownSize, state.unknownWindowSize);
 			for (const chain of state.chains) {
 				const rec = editorForLimit(chain);
 				rec.server = chain.limit || "";
@@ -338,6 +342,7 @@ module.exports = plugin.defineWindow((ctx) => {
 				settings,
 				room,
 				modeState,
+				unknownState,
 				rebalance,
 				log,
 				serving,
@@ -349,6 +354,7 @@ module.exports = plugin.defineWindow((ctx) => {
 				call("contextLimit", {}),
 				call("contextBuffer", {}),
 				call("contextMode", {}),
+				call("unknownWindow", {}),
 				call("rebalance", {}),
 				call("log", {}),
 				call("inUse", {}),
@@ -364,8 +370,12 @@ module.exports = plugin.defineWindow((ctx) => {
 			state.bufferEnforce =
 				room && room.enforce === "necessary" ? "necessary" : "always";
 			const mode = modeState || {};
-			state.contextMode = mode.mode === "rolling" ? "rolling" : "compact";
+			state.contextMode =
+				mode.mode === "rolling" || mode.mode === "trim" ? mode.mode : "compact";
 			state.contextKeep = mode.keep || "";
+			state.unknownWindowMode =
+				unknownState && unknownState.mode === "manual" ? "manual" : "auto";
+			state.unknownWindowSize = unknownState?.value || "";
 			state.rebalance = rebalance?.value || "";
 			state.rebalanceAuto = Boolean(rebalance?.auto);
 			state.rebalanceNextAt = Number(rebalance?.nextAt) || 0;
@@ -443,6 +453,12 @@ module.exports = plugin.defineWindow((ctx) => {
 		void run(() => call("setRebalance", { value }));
 	}
 
+	function commitUnknownSize() {
+		const value = editors.unknownSize.Text();
+		if (value === state.unknownWindowSize) return;
+		void run(() => call("setUnknownWindowSize", { value }));
+	}
+
 	function commitModelLimit(key) {
 		const rec = limitEditors.get(key);
 		if (rec === undefined) return;
@@ -472,6 +488,10 @@ module.exports = plugin.defineWindow((ctx) => {
 	editors.rebalance.Submitted.Connect(commitRebalance);
 	editors.rebalance.FocusChanged.Connect((focused) => {
 		if (!focused) commitRebalance();
+	});
+	editors.unknownSize.Submitted.Connect(commitUnknownSize);
+	editors.unknownSize.FocusChanged.Connect((focused) => {
+		if (!focused) commitUnknownSize();
 	});
 
 	async function chooseProvider(providerID, wire) {
@@ -867,21 +887,6 @@ module.exports = plugin.defineWindow((ctx) => {
 						w: 1,
 					}),
 					ui.checkbox({
-						checked: entry.assumeWindows,
-						help: "borrow the window of an identically named model on another provider when this one publishes none",
-						key: `assume-${providerKey}`,
-						onChange: (event) => {
-							const enabled = event.checked === true;
-							void run(() =>
-								call("setAssumeWindows", {
-									enabled,
-									providerID: entry.providerID,
-								}),
-							);
-						},
-						text: t("assumeWindows"),
-					}),
-					ui.checkbox({
 						checked: entry.freeOnly,
 						help: "use only this credential's free models",
 						key: `free-${providerKey}`,
@@ -984,12 +989,18 @@ module.exports = plugin.defineWindow((ctx) => {
 				}),
 			);
 		}
-		if (target.contextSource === "assumed" || target.context === 0) {
+		if (
+			target.contextSource === "assumed" ||
+			target.contextSource === "manual" ||
+			target.context === 0
+		) {
 			pieces.push(
 				ui.text(
 					target.contextSource === "assumed"
 						? ` · ${formatTokens(target.context)} ${t("assumedFrom")} ${target.assumedFrom}`
-						: ` · ${t("unknownWindow")}`,
+						: target.contextSource === "manual"
+							? ` · ${t("unknownWindowSize")} ${formatTokens(target.context)}`
+							: ` · ${t("unknownWindow")}`,
 					{
 						color: "text-faint",
 						key: "target-window",
@@ -1398,19 +1409,19 @@ module.exports = plugin.defineWindow((ctx) => {
 		const rebalanceRow = [
 			ui.checkbox({
 				checked: state.rebalanceAuto,
-				help: "check the head of the order again after the time beside this, so a cheaper target that has recovered is used again. Off means only a change to the order — a pick, a reorder, a switch, a chain edit — moves a row.",
+				help: "probe every credential marked limited on this interval with one tiny completion request. A valid reply clears limited and routing starts from that credential again; healthy credentials are never probed. Off means limited credentials are cleared only when routing next tries them or a change to the order resets the row.",
 				key: "rebalance-auto",
 				onChange: (event) => {
 					const enabled = event.checked === true;
 					void run(() => call("setRebalanceAuto", { enabled }));
 				},
-				text: t("rebalance"),
+				text: t("checkEvery"),
 			}),
 			field(
 				"rebalance-field",
 				editors.rebalance,
 				formatDuration(DEFAULT_REBALANCE_MS),
-				"how long a row holds its balance before checking the head of the order again: 90m, 5h, 1d 2h; empty keeps the built-in 5h. 0 turns the switch off, and any length typed here turns it back on.",
+				"how often limited credentials are checked with one tiny completion request: 90m, 5h, 1d 2h; empty keeps the built-in 5h. 0 turns the switch off, and any length typed here turns it back on.",
 			),
 		];
 		if (state.rebalanceNextAt > state.clock) {
@@ -1419,7 +1430,7 @@ module.exports = plugin.defineWindow((ctx) => {
 					`(in ${formatRemaining(state.rebalanceNextAt - state.clock)})`,
 					{
 						color: "text-weak",
-						help: "how long until the row checks the head of the order again, measured from the last check",
+						help: "how long until the next check of limited credentials, measured from the last check",
 						key: "rebalance-note",
 						size: 13,
 					},
@@ -1444,7 +1455,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		const limitRow = [
 			ui.text(t("contextLimit"), {
 				color: "text-weak",
-				help: "The limit the balancer acts on a conversation at — compacting it in compact mode, rolling it in rolling mode — and what that works out to after the buffer comes off: the number at the end of the line. A size in thousands — 200 is two hundred thousand — or a share of the 1M window every balancer model declares, like 20%. Empty keeps the built-in 20%. A model can override it with a limit of its own.",
+				help: "The limit the balancer acts on a conversation at — compacting it in compact mode, rolling it to the newest kept tokens in rolling mode, or dropping its oldest turns just enough in trim mode — and what that works out to after the buffer comes off: the number at the end of the line. A size in thousands — 200 is two hundred thousand — or a share of the 1M window every balancer model declares, like 20%. Empty keeps the built-in 20%. A model can override it with a limit of its own.",
 				key: "context-limit-label",
 				size: 13,
 			}),
@@ -1549,12 +1560,12 @@ module.exports = plugin.defineWindow((ctx) => {
 		const modeRow = [
 			ui.text(t("contextMode"), {
 				color: "text-weak",
-				help: "what happens when a conversation reaches the limit above. compact asks the host to summarise it; rolling drops everything before the newest turns that fit the keep below on the way out, leaving the stored history alone. Step sizes fall back to the keep and the window rolls forward again as the conversation grows.",
+				help: "what happens when a conversation reaches the limit above. compact asks the host to summarise it; rolling drops everything before the newest turns that fit the keep below on the way out; trim keeps the conversation at the limit and drops only its oldest turns, just enough to stay at the limit. Every mode leaves the stored history alone; rolling and trim roll forward again as the conversation grows.",
 				key: "context-mode-label",
 				size: 13,
 			}),
 			ui.select({
-				help: "compact summarises at the limit; rolling keeps only the newest kept tokens",
+				help: "compact summarises at the limit; rolling keeps only the newest kept tokens; trim stays at the limit and drops only the oldest turns",
 				key: "context-mode-select",
 				onChange: (event) => {
 					const value = event.value || "compact";
@@ -1563,33 +1574,41 @@ module.exports = plugin.defineWindow((ctx) => {
 				options: [
 					{ label: t("compact"), value: "compact" },
 					{ label: t("rolling"), value: "rolling" },
+					{ label: t("trim"), value: "trim" },
 				],
 				value: state.contextMode,
-				w: 110,
+				w: 140,
 			}),
-			ui.text(t("keep"), {
-				color: "text-weak",
-				help: "how many tokens of the newest turns rolling keeps when it cuts: a size in thousands — 15 is fifteen thousand — or with a k suffix. Empty keeps the built-in 15k. A share is refused: the keep belongs to no single window.",
-				key: "keep-label",
-				size: 13,
-			}),
-			field(
-				"keep-field",
-				editors.keep,
-				"15",
-				"the rolling keep in thousands — 15 is fifteen thousand — or with a k suffix; empty restores the default 15k",
-			),
 		];
-		const kept = contextKeepTokens(keepText);
-		if (kept > 0) {
+		// The rolling keep only applies in rolling mode; hiding it in compact and
+		// trim keeps it from reading as an active setting. The stored value stays
+		// in state so switching back to rolling shows it again.
+		if (state.contextMode === "rolling") {
 			modeRow.push(
-				ui.text(formatTokens(kept), {
-					color: "text-faint",
-					help: "what the rolling keep works out to",
-					key: "keep-tokens",
+				ui.text(t("keep"), {
+					color: "text-weak",
+					help: "how many tokens of the newest turns rolling keeps when it cuts: a size in thousands — 15 is fifteen thousand — or with a k suffix, or a share of the context limit above (50% of 350k is 175k). Empty keeps the built-in 15k.",
+					key: "keep-label",
 					size: 13,
 				}),
+				field(
+					"keep-field",
+					editors.keep,
+					"15",
+					"the rolling keep in thousands — 15 is fifteen thousand — or with a k suffix, or a share of the context limit; empty restores the default 15k",
+				),
 			);
+			const kept = contextKeepTokens(keepText, cut);
+			if (kept > 0) {
+				modeRow.push(
+					ui.text(formatTokens(kept), {
+						color: "text-faint",
+						help: "what the rolling keep works out to",
+						key: "keep-tokens",
+						size: 13,
+					}),
+				);
+			}
 		}
 		children.push(
 			ui.row(
@@ -1601,6 +1620,73 @@ module.exports = plugin.defineWindow((ctx) => {
 					wrap: true,
 				},
 				modeRow,
+			),
+		);
+
+		const unknownRow = [
+			ui.text(t("unknownWindowMode"), {
+				color: "text-weak",
+				help: "when a provider does not publish a context window for a model. Published or declared windows are always used as-is. Borrow smallest published uses the smallest published window from an identically named model on another provider; Use one manual size applies the token size beside it to every model whose provider publishes no window. Free spellings never borrow automatically.",
+				key: "unknown-window-label",
+				size: 13,
+			}),
+			ui.select({
+				help: "when a provider does not publish a context window for a model: borrow the smallest published window from an identically named model on another provider, or use one manual token size for every such model. Published windows are unaffected.",
+				key: "unknown-window-mode",
+				onChange: (event) => {
+					const mode = event.value === "manual" ? "manual" : "auto";
+					if (mode === state.unknownWindowMode) return;
+					void run(() => call("setUnknownWindowMode", { mode }));
+				},
+				options: [
+					{ label: t("unknownWindowBorrow"), value: "auto" },
+					{ label: t("unknownWindowManual"), value: "manual" },
+				],
+				value: state.unknownWindowMode,
+				w: 230,
+			}),
+		];
+		// The manual size only applies in manual mode; hiding it in auto keeps it
+		// from reading as an active setting. The stored value survives the switch.
+		if (state.unknownWindowMode === "manual") {
+			const unknownSizeText = editors.unknownSize.Text();
+			const unknownTokens = unknownWindowTokens(unknownSizeText);
+			unknownRow.push(
+				ui.text(t("unknownWindowSize"), {
+					color: "text-weak",
+					help: "the one token size applied to every model whose provider does not publish a window while the mode is Use one manual size: a size in thousands — 200 is two hundred thousand — or with a k or m suffix. Empty leaves those windows unresolved. Published windows are unaffected.",
+					key: "unknown-window-size-label",
+					size: 13,
+				}),
+				field(
+					"unknown-window-field",
+					editors.unknownSize,
+					"200",
+					"the manual size for models whose provider does not publish a window: a token size in thousands — 200 is two hundred thousand — or with a k or m suffix; empty clears it. Shares are not accepted. Published windows are unaffected.",
+					72,
+				),
+			);
+			if (unknownTokens > 0) {
+				unknownRow.push(
+					ui.text(formatTokens(unknownTokens), {
+						color: "text-faint",
+						help: "what the manual size works out to",
+						key: "unknown-window-tokens",
+						size: 13,
+					}),
+				);
+			}
+		}
+		children.push(
+			ui.row(
+				{
+					align: "center",
+					gap: 6,
+					key: "unknown-window-row",
+					w: "full",
+					wrap: true,
+				},
+				unknownRow,
 			),
 		);
 
@@ -1858,6 +1944,36 @@ module.exports = plugin.defineWindow((ctx) => {
 						size: 11,
 					},
 				),
+				ui.text(
+					`${t("contextMode")} ${state.contextMode}${
+						state.contextMode === "rolling"
+							? ` · ${t("keep")} ${state.contextKeep || t("defaultValue")}`
+							: ""
+					}`,
+					{
+						color: "text-weak",
+						key: "diag-context-mode",
+						mono: true,
+						size: 11,
+					},
+				),
+				ui.text(
+					`unpublished window ${
+						state.unknownWindowMode === "manual"
+							? t("unknownWindowManual")
+							: t("unknownWindowBorrow")
+					}${
+						state.unknownWindowMode === "manual" && state.unknownWindowSize
+							? ` (manual size ${state.unknownWindowSize})`
+							: ""
+					}`,
+					{
+						color: "text-weak",
+						key: "diag-unknown-window",
+						mono: true,
+						size: 11,
+					},
+				),
 			];
 			diag.push(
 				ui.col(
@@ -1994,6 +2110,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			editors.buffer.Version(),
 			editors.keep.Version(),
 			editors.rebalance.Version(),
+			editors.unknownSize.Version(),
 		].join(":");
 		return view.Memo("balancer-panel", version, () => buildPanel(props));
 	}

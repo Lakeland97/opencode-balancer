@@ -1,12 +1,12 @@
 import type { Database } from "bun:sqlite";
 
 /**
- * How long a row keeps its balance before it checks the head of its order again.
+ * How often limited credentials are checked with one tiny probe request.
  *
- * A provider's quota refills on a five-hour window, so a row that failed over to
- * an expensive target should give the cheaper ones another chance after that
- * long. The clock is periodic, not idle: it is measured from the last check, so
- * a conversation that keeps talking still reaches it.
+ * A provider's quota refills on a five-hour window, so a credential parked as
+ * limited gets another chance to answer after that long even if no ordinary
+ * request has needed it. The clock is periodic, not idle: it is measured from
+ * the last check, so a conversation that keeps talking still reaches it.
  */
 export const DEFAULT_REBALANCE_MS = 5 * 60 * 60_000;
 
@@ -30,7 +30,7 @@ export type ParsedDuration =
  * A unit is required, because the fields either side of this one read a bare
  * number as thousands of tokens — `5` here could not be told apart from five
  * hours or five seconds. An empty value is the built-in default, not zero, so a
- * field left blank keeps the window rather than switching it off.
+ * field left blank keeps the interval rather than switching it off.
  */
 export function parseDuration(text: string): ParsedDuration {
 	const trimmed = text.trim().toLowerCase();
@@ -44,7 +44,7 @@ export function parseDuration(text: string): ParsedDuration {
 		const piece = /^(\d+(?:\.\d+)?)([dhms])$/.exec(part);
 		if (!piece) {
 			return {
-				error: `"${text}" is not a duration. Give a number and a unit, like 90m or 5h; 0 switches the window off.`,
+				error: `"${text}" is not a duration. Give a number and a unit, like 90m or 5h; 0 switches the check off.`,
 				ok: false,
 			};
 		}
@@ -63,11 +63,11 @@ export function formatDuration(ms: number): string {
 }
 
 /**
- * The window as hours and minutes, for the note beside the field.
+ * The interval as hours and minutes, for the note beside the field.
  *
  * `formatDuration` is for editing: it wants one unit, so `90m` stays `90m`
  * rather than becoming `1.5h`. This is for reading, and reads the way a person
- * says it — `1h 30m`, `5h`, `45m` — so the field's value and the window it is
+ * says it — `1h 30m`, `5h`, `45m` — so the field's value and the interval it is
  * actually applied as can be compared at a glance.
  */
 export function formatSpan(ms: number): string {
@@ -81,9 +81,9 @@ export function formatSpan(ms: number): string {
 }
 
 /**
- * How long until the balance lapses, read the way the note says it: `(in 4h
- * 12m)`. A remainder under a minute is said as `<1m` rather than `0m`, because
- * the note means "about to happen", not "already happened".
+ * How long until the next check of limited credentials, read the way the note
+ * says it: `(in 4h 12m)`. A remainder under a minute is said as `<1m` rather
+ * than `0m`, because the note means "about to happen", not "already happened".
  */
 export function formatRemaining(ms: number): string {
 	if (!Number.isFinite(ms) || ms <= 0) return "";
@@ -91,7 +91,7 @@ export function formatRemaining(ms: number): string {
 	return formatSpan(ms);
 }
 
-/** The window as typed, or undefined when it has never been set. */
+/** The check interval as typed, or undefined when it has never been set. */
 export function readRebalance(db: Database): string | undefined {
 	return db
 		.query<{ value: string }, [string]>(
@@ -108,8 +108,8 @@ export function setRebalance(db: Database, value: string): void {
 }
 
 /**
- * Whether the periodic re-check runs at all. Unset reads as on, which is what
- * every version before the switch did.
+ * Whether the periodic check of limited credentials runs at all. Unset reads
+ * as on, which is what every version before the switch did.
  */
 export function getRebalanceAuto(db: Database): boolean {
 	const row = db
@@ -128,23 +128,23 @@ export function setRebalanceAuto(db: Database, enabled: boolean): void {
 }
 
 /**
- * The re-check window in milliseconds. `0` means a row never re-checks the head
- * on its own, which is also what the switch being off says: the length is kept
- * beside it, so turning the switch back on restores the window that was set
- * rather than a default nobody chose. Anything unreadable falls back to the
- * default rather than to an accidental "never": a typo must not pin a session to
- * one trail for good.
+ * The check interval in milliseconds. `0` means limited credentials are never
+ * probed on a timer, which is also what the switch being off says: the length
+ * is kept beside it, so turning the switch back on restores the interval that
+ * was set rather than a default nobody chose. Anything unreadable falls back to
+ * the default rather than to an accidental "never": a typo must not switch the
+ * check off for good.
  */
 export function rebalanceAfterMs(db: Database): number {
 	return rebalanceWindowMs(getRebalanceAuto(db), readRebalance(db));
 }
 
 /**
- * The window those two settings add up to, without a database in hand.
+ * The interval those two settings add up to, without a database in hand.
  *
  * The panel shows the number beside the field, so it needs the same answer the
- * router will use — including the switch being off and a value it could not
- * parse — rather than re-deriving it and drifting from the server.
+ * check trigger will use — including the switch being off and a value it could
+ * not parse — rather than re-deriving it and drifting from the server.
  */
 export function rebalanceWindowMs(auto: boolean, text: string | undefined) {
 	if (!auto) return 0;

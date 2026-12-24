@@ -23,7 +23,7 @@ import { invalidateCatalog, loadCatalog } from "./connectors";
 import { forgetRoutingMemory } from "./hooks";
 import { recordLog } from "./log";
 import type { WriteResult } from "./settings";
-import { writeUsePin } from "./use-pin";
+import { clearUsePin, writeUsePin } from "./use-pin";
 
 type Pair = { providerID: string; alias: string };
 /** A chain target is named by its provider alone; a credential pair is not its key. */
@@ -154,6 +154,14 @@ export async function writeUseWithAuthority(
 		else if (!result.ok) refusal ||= result.message;
 	}
 	if (adopted.length === 0) {
+		// No row names this provider. No request can ever spend the pin written
+		// by `writeUse`, so leaving it would keep the credential reading
+		// `pending` forever; the authority step is where the rows are known, so
+		// it clears the pick back out.
+		const held = catalog.families.some((family) =>
+			family.targets.some((target) => target.providerID === providerID),
+		);
+		if (!held) clearUsePin(db);
 		return {
 			message: refusal
 				? `${use.message} ${refusal}`

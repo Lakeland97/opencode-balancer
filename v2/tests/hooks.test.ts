@@ -9,8 +9,10 @@ import {
 	readLimitedUntil,
 	saveAccount,
 	setAccountEnabled,
+	setAccountFreeOnly,
 	setActiveAccount,
 } from "../core/accounts";
+import { saveChain } from "../core/chains";
 import { readCompactPromptTokens, setModelLimit } from "../core/context";
 import { listEvents } from "../core/events";
 import { setBalancingEnabled } from "../core/priority";
@@ -25,12 +27,13 @@ import {
 	ontoTarget,
 	registerHooks,
 } from "../server/hooks";
+import { noteModelUnavailable } from "../server/model-availability";
 import { setInternetProbe } from "../server/reachability";
 import { markRateLimited } from "../server/request-state";
 import { noteSessionTokens } from "../server/route-memory";
 import { registerBalancerRpc } from "../server/rpc";
 import { usePinFor } from "../server/use-pin";
-import { writeUse } from "../server/writes";
+import { writeUse, writeUseWithAuthority } from "../server/writes";
 
 const PROVIDER = "anthropic";
 const MODEL = { id: "claude-test", providerID: PROVIDER };
@@ -724,6 +727,182 @@ describe("a pick made for one row", () => {
 	});
 });
 
+describe("a pick the active row cannot serve", () => {
+	const offered = (
+		providerID: string,
+		modelID: string,
+		context = 1_000_000,
+	) => ({
+		enabled: true,
+		limit: { context, output: 4096 },
+		modelID,
+		name: modelID,
+		package: PACKAGE,
+		providerID,
+		settings: { baseURL: `https://${providerID}.invalid/v1` },
+		type: "chat",
+	});
+
+	async function setup(
+		models: ReturnType<typeof offered>[],
+		accounts: string[],
+	) {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		const ctx = {
+			model: { list: async () => ({ data: models }) },
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		for (const providerID of accounts) {
+			saveAccount(db, providerID, "a", apiAuth(`sk-${providerID}`));
+		}
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { db, registry };
+	}
+
+	const request = (sessionID: string) => ({
+		agent: "build",
+		headers: {} as Record<string, string>,
+		kind: "primary",
+		model: { id: "alpha-1", providerID: "balancer" },
+		sessionID,
+	});
+
+	test("a pick whose window cannot hold the conversation is discarded", async () => {
+		const { db, registry } = await setup(
+			[offered("p1", "alpha-1", 1_000_000), offered("p2", "alpha-1", 200_000)],
+			["p1", "p2"],
+		);
+		writeUse(db, { alias: "a", providerID: "p2" });
+		// The conversation is larger than p2 can hold, so routing walks past the
+		// pick to p1. This request is the one the pick was waiting for; holding
+		// the pin after it would leave p2 reading `pending` on every later turn
+		// while no request could ever start there.
+		noteSessionTokens(db, "window-pick", 250_000);
+
+		const event = request("window-pick");
+		await registry["model.request"](event);
+
+		expect(event.headers.authorization).toBe("Bearer sk-p1");
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("a pick whose target the row no longer offers is discarded", async () => {
+		const { db, registry } = await setup(
+			[offered("p1", "alpha-1")],
+			["p1", "p2"],
+		);
+		// The stored row still names p2, but p2 no longer publishes the model, so
+		// its target is `available: false`. The pick belongs to this row and the
+		// row can never use it: it has to be discarded here rather than held
+		// forever with `pending` set.
+		saveChain(db, {
+			familyKey: "alpha-1",
+			label: "Alpha One",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p2.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p2",
+				},
+			],
+		});
+		invalidateCatalog();
+		writeUse(db, { alias: "a", providerID: "p2" });
+
+		const event = request("unavailable-target");
+		await registry["model.request"](event);
+
+		expect(event.headers.authorization).toBe("Bearer sk-p1");
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("a pick whose model the provider refused is discarded", async () => {
+		const { db, registry } = await setup(
+			[offered("p1", "alpha-1"), offered("p2", "alpha-1")],
+			["p1", "p2"],
+		);
+		writeUse(db, { alias: "a", providerID: "p2" });
+		// A refusal for this exact pair is a route condition the row cannot start
+		// on. The request goes to p1 and settles the pick instead of restoring it.
+		noteModelUnavailable(db, "p2", "alpha-1");
+
+		const event = request("refused-model-pick");
+		await registry["model.request"](event);
+
+		expect(event.headers.authorization).toBe("Bearer sk-p1");
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("a pick blocked by free-only with no free spelling is discarded", async () => {
+		const { db, registry } = await setup(
+			[offered("p1", "alpha-1"), offered("p2", "alpha-1")],
+			["p1", "p2"],
+		);
+		setAccountFreeOnly(db, "p2", "a", true);
+		writeUse(db, { alias: "a", providerID: "p2" });
+
+		const event = request("free-only-pick");
+		await registry["model.request"](event);
+
+		expect(event.headers.authorization).toBe("Bearer sk-p1");
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("a pick for a row with no usable target is discarded, not left pending", async () => {
+		const { db, registry } = await setup([offered("p2", "alpha-1")], ["p2"]);
+		setAccountFreeOnly(db, "p2", "a", true);
+		writeUse(db, { alias: "a", providerID: "p2" });
+
+		// This row has nowhere to send at all. The pick still names a row that
+		// can never start on it, so it is discarded instead of restored on the
+		// next request forever.
+		const event = request("unroutable-pick");
+		await registry["model.request"](event);
+
+		expect((event as { baseURL?: string }).baseURL).toBeUndefined();
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("use on a provider no row can hold discards the pick", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		saveAccount(db, "p2", "a", apiAuth("sk-2"));
+		invalidateCatalog();
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [offered("p1", "alpha-1")],
+				}),
+			},
+			session: { hook: async () => ({ dispose: async () => {} }) },
+		};
+
+		// p2 offers nothing the catalogue can route. writeUse records the pick
+		// before authority is known, so the authority step must drop it again;
+		// otherwise no request on any row would ever clear this `pending`.
+		const result = await writeUseWithAuthority(ctx as unknown as Context, db, {
+			alias: "a",
+			providerID: "p2",
+		});
+
+		expect(result.ok).toBe(true);
+		expect(usePinFor(db)).toBeUndefined();
+	});
+});
+
 describe("two models in one session", () => {
 	/** Two models, each offered by providers of its own. */
 	async function twoModels() {
@@ -1050,20 +1229,63 @@ describe("a balance that has gone stale", () => {
 		sessionID,
 	});
 
-	test("past the window the row checks the head of the order again", async () => {
-		const start = Date.now();
-		const { registry } = await twoProviders();
-		await failOverFromTheHead(registry, "stale-window");
+	const validCompletion = () =>
+		new Response(
+			JSON.stringify({
+				choices: [{ message: { content: "pong", role: "assistant" } }],
+			}),
+			{ headers: { "content-type": "application/json" }, status: 200 },
+		);
 
-		// Five hours on, the check is due: p1's park is long expired, so the head
-		// of the order can serve again rather than the row staying on the target
-		// the failure left it on.
+	/** Stub the probe fetch while catalogue reads still answer with 404. */
+	function stubProbeFetch(
+		answer: (
+			request: Request,
+		) => Response | Promise<Response> = validCompletion,
+	) {
+		const original = globalThis.fetch;
+		const calls: Request[] = [];
+		globalThis.fetch = (async (input: Request | URL | string) => {
+			const request = input instanceof Request ? input : new Request(input);
+			calls.push(request.clone());
+			if (request.url.endsWith("/models")) {
+				return new Response("no catalogue", { status: 404 });
+			}
+			return answer(request);
+		}) as typeof fetch;
+		return {
+			completions: () =>
+				calls.filter((entry) => !entry.url.endsWith("/models")),
+			restore() {
+				globalThis.fetch = original;
+			},
+		};
+	}
+
+	test("past the check interval limited credentials are probed and the head serves again", async () => {
+		const start = Date.now();
+		const { db, registry } = await twoProviders();
+		await failOverFromTheHead(registry, "stale-window");
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeDefined();
+
+		// Five hours on, the check is due: p1 is still marked limited, so the
+		// probe asks it with one tiny completion. A valid answer clears its park,
+		// drops the trail and lets the head of the order serve again.
 		setSystemTime(start + FIVE_HOURS + 60_000);
+		const fetched = stubProbeFetch();
 		try {
 			const event = request("stale-window");
 			await registry["model.request"](event);
 			expect(event.headers.authorization).toBe("Bearer sk-1");
+			const sent = fetched.completions();
+			expect(sent).toHaveLength(1);
+			expect(sent[0]?.url).toBe("https://p1.invalid/v1/chat/completions");
+			expect(sent[0]?.headers.get("authorization")).toBe("Bearer sk-1");
+			// Only the limited credential is probed; p2 is healthy.
+			expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeUndefined();
+			expect(readLimitedReason(db, "p1", "a")).toBeUndefined();
 		} finally {
+			fetched.restore();
 			setSystemTime();
 		}
 	});
@@ -1110,28 +1332,81 @@ describe("a balance that has gone stale", () => {
 		}
 
 		// One hour and a minute after the seed, with the conversation still live,
-		// the check fires and returns the row to the cheaper head.
+		// the check fires, probes the limited p1 and returns the row to the head.
 		setSystemTime(start + FIVE_HOURS + 60_000);
+		const fetched = stubProbeFetch();
 		try {
 			const event = request("busy-window");
 			await registry["model.request"](event);
 			expect(event.headers.authorization).toBe("Bearer sk-1");
+			expect(fetched.completions()).toHaveLength(1);
+			expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeUndefined();
 		} finally {
+			fetched.restore();
 			setSystemTime();
 		}
 	});
 
-	test("a check restarts the clock, so the next one is a full window later", async () => {
+	test("a check restarts the clock, so the next one is a full interval later", async () => {
 		const start = Date.now();
 		const { db, registry } = await twoProviders();
 		await failOverFromTheHead(registry, "next-check");
 		setSystemTime(start + FIVE_HOURS + 60_000);
+		const fetched = stubProbeFetch();
 		try {
 			const event = request("next-check");
 			await registry["model.request"](event);
 			expect(event.headers.authorization).toBe("Bearer sk-1");
 			expect(nextRebalanceAt(db)).toBe(start + 2 * FIVE_HOURS + 60_000);
 		} finally {
+			fetched.restore();
+			setSystemTime();
+		}
+	});
+
+	test("a failed check leaves the credential limited and the current target serving", async () => {
+		const start = Date.now();
+		const { db, registry } = await twoProviders();
+		await failOverFromTheHead(registry, "check-fails");
+
+		setSystemTime(start + FIVE_HOURS + 60_000);
+		const fetched = stubProbeFetch(() => new Response(null, { status: 429 }));
+		try {
+			const event = request("check-fails");
+			await registry["model.request"](event);
+			// p1 was asked and refused, so its park stays and p2 keeps serving.
+			expect(event.headers.authorization).toBe("Bearer sk-2");
+			expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeDefined();
+			expect(readLimitedReason(db, "p1", "a")).toBe("HTTP 429");
+			const sent = fetched.completions();
+			expect(sent).toHaveLength(1);
+			expect(sent[0]?.headers.get("authorization")).toBe("Bearer sk-1");
+			// The clock still moves, so the refusal is not retried on every request.
+			expect(nextRebalanceAt(db)).toBe(start + 2 * FIVE_HOURS + 60_000);
+		} finally {
+			fetched.restore();
+			setSystemTime();
+		}
+	});
+
+	test("healthy credentials are not probed when the check is due", async () => {
+		const start = Date.now();
+		const { db, registry } = await twoProviders();
+		const first = request("all-healthy");
+		await registry["model.request"](first);
+		expect(first.headers.authorization).toBe("Bearer sk-1");
+
+		setSystemTime(start + FIVE_HOURS + 60_000);
+		const fetched = stubProbeFetch();
+		try {
+			const event = request("all-healthy");
+			await registry["model.request"](event);
+			expect(event.headers.authorization).toBe("Bearer sk-1");
+			expect(fetched.completions()).toHaveLength(0);
+			// The interval elapsed and the check ran, so the clock restarted.
+			expect(nextRebalanceAt(db)).toBe(start + 2 * FIVE_HOURS + 60_000);
+		} finally {
+			fetched.restore();
 			setSystemTime();
 		}
 	});
@@ -1207,11 +1482,15 @@ describe("a balance that has gone stale", () => {
 		// Three hours: inside the built-in five, past the two that were asked for,
 		// and p1's park expired long ago, so only the trail could explain p2.
 		setSystemTime(start + 3 * 60 * 60_000);
+		const fetched = stubProbeFetch();
 		try {
 			const event = request("narrow-window");
 			await registry["model.request"](event);
 			expect(event.headers.authorization).toBe("Bearer sk-1");
+			expect(fetched.completions()).toHaveLength(1);
+			expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeUndefined();
 		} finally {
+			fetched.restore();
 			setSystemTime();
 		}
 	});

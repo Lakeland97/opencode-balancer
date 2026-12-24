@@ -19,7 +19,7 @@ import { nextRebalanceAt } from "../server/hooks";
 import {
 	noteServed,
 	resetRouteMemory,
-	writeRebalanceSince,
+	writeCheckSince,
 } from "../server/route-memory";
 
 function freshDb() {
@@ -31,13 +31,13 @@ function freshDb() {
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
 
-// The balance is the client's and outlives a case, so each test starts from an
-// untouched order rather than inheriting the previous one's trails.
+// Routing memory is the client's and outlives a case, so each test starts from
+// an untouched order rather than inheriting the previous one's trails.
 beforeEach(() => {
 	resetRouteMemory();
 });
 
-describe("how long a row keeps its balance", () => {
+describe("how often limited credentials are checked", () => {
 	test("a number and a unit is a duration in any of the units", () => {
 		expect(parseDuration("5h")).toEqual({ ms: 5 * 3_600_000, ok: true });
 		expect(parseDuration("90m")).toEqual({ ms: 90 * 60_000, ok: true });
@@ -55,15 +55,15 @@ describe("how long a row keeps its balance", () => {
 		});
 	});
 
-	test("zero, never and off switch the window off", () => {
+	test("zero, never and off switch the check off", () => {
 		for (const text of ["0", "never", "off", "OFF", " 0 "]) {
 			expect(parseDuration(text)).toEqual({ ms: 0, ok: true });
 		}
 	});
 
 	test("empty is the built-in default, not zero", () => {
-		// A field left blank keeps the window; treating it as "0" would silently
-		// switch off the thing the field exists to configure.
+		// A field left blank keeps the interval; treating it as "0" would
+		// silently switch off the thing the field exists to configure.
 		expect(parseDuration("")).toEqual({ ok: true });
 		expect(parseDuration("   ")).toEqual({ ok: true });
 	});
@@ -92,34 +92,31 @@ describe("how long a row keeps its balance", () => {
 		expect(formatDuration(0)).toBe("never");
 	});
 
-	test("the countdown is the soonest row to re-check, not the window", () => {
+	test("the countdown is when the next check is due, not the interval", () => {
 		const db = freshDb();
 		const start = 1_000_000 + 2 * HOUR;
-		// Two rows began their balance at different moments: one two hours ago,
-		// one a minute ago. The first to check is the one that began two hours
-		// ago, since the window runs from the last check and five hours from then
-		// is three hours away, while the newer one has nearly five.
-		writeRebalanceSince(db, "older", start - 2 * HOUR);
-		writeRebalanceSince(db, "newer", start - MINUTE);
+		// The check began two hours ago, so with a five-hour interval the next
+		// one is three hours away rather than a full interval from now.
+		writeCheckSince(db, start - 2 * HOUR);
 
 		expect(nextRebalanceAt(db, start)).toBe(start - 2 * HOUR + 5 * HOUR);
 	});
 
-	test("traffic does not move a row's clock", () => {
+	test("traffic does not move the check clock", () => {
 		const db = freshDb();
 		const start = 1_000_000;
-		writeRebalanceSince(db, "row", start - 2 * HOUR);
+		writeCheckSince(db, start - 2 * HOUR);
 		// A row that keeps answering must still come due: the served note is the
-		// answer clock, and the re-check clock is a different fact.
+		// answer clock, and the check clock is a different fact.
 		noteServed(db, "row", { modelID: "row", providerID: "p1" }, start - MINUTE);
 
 		expect(nextRebalanceAt(db, start)).toBe(start - 2 * HOUR + 5 * HOUR);
 	});
 
-	test("nothing counting down when the switch is off", () => {
+	test("nothing counting down when the check is off", () => {
 		const db = freshDb();
 		setRebalanceAuto(db, false);
-		writeRebalanceSince(db, "row", 1_000_000);
+		writeCheckSince(db, 1_000_000);
 
 		expect(nextRebalanceAt(db, 1_000_000)).toBeUndefined();
 	});
@@ -131,15 +128,15 @@ describe("how long a row keeps its balance", () => {
 	test("a check already due is waiting on the next request, not pending", () => {
 		const db = freshDb();
 		const start = 1_000_000;
-		writeRebalanceSince(db, "row", start - 6 * HOUR);
+		writeCheckSince(db, start - 6 * HOUR);
 
 		expect(nextRebalanceAt(db, start)).toBeUndefined();
 	});
 
 	test("the note beside the field says how long is left", () => {
 		// The field keeps what was typed (`90m` is still `90m`); the note says
-		// how long until the balance starts over, which is what a person is
-		// actually asking the control.
+		// how long until the next check, which is what a person is actually asking
+		// the control.
 		expect(formatSpan(90 * 60_000)).toBe("1h 30m");
 		expect(formatSpan(5 * 3_600_000)).toBe("5h");
 		expect(formatSpan(45 * 60_000)).toBe("45m");
@@ -153,9 +150,9 @@ describe("how long a row keeps its balance", () => {
 		expect(formatRemaining(0)).toBe("");
 	});
 
-	test("the note follows the switch and an unreadable value, as routing does", () => {
+	test("the note follows the switch and an unreadable value, as the trigger does", () => {
 		// Off is "never", whatever length sits beside it, because that is the
-		// window routing applies.
+		// interval the trigger applies.
 		expect(rebalanceWindowMs(false, "5h")).toBe(0);
 		expect(rebalanceWindowMs(false, "junk")).toBe(0);
 		// On with nothing typed is the built-in default.
@@ -168,7 +165,7 @@ describe("how long a row keeps its balance", () => {
 	});
 });
 
-describe("the stored window", () => {
+describe("the stored check interval", () => {
 	test("it round-trips as the user typed it", () => {
 		const db = freshDb();
 		expect(readRebalance(db)).toBeUndefined();
@@ -183,28 +180,28 @@ describe("the stored window", () => {
 		expect(DEFAULT_REBALANCE_MS).toBe(5 * 3_600_000);
 	});
 
-	test("zero is the window switched off", () => {
+	test("zero is the check switched off", () => {
 		const db = freshDb();
 		setRebalance(db, "0");
 		expect(rebalanceAfterMs(db)).toBe(0);
 	});
 
-	test("a custom window is read back in milliseconds", () => {
+	test("a custom interval is read back in milliseconds", () => {
 		const db = freshDb();
 		setRebalance(db, "2h");
 		expect(rebalanceAfterMs(db)).toBe(2 * 3_600_000);
 	});
 
 	test("a typo falls back to the default, never to never", () => {
-		// A stray character must not pin a session to one trail for good; the
-		// safe failure is the window as it was before anyone typed anything.
+		// A stray character must not switch the periodic check off for good; the
+		// safe failure is the interval as it was before anyone typed anything.
 		const db = freshDb();
 		setRebalance(db, "2 hors");
 		expect(rebalanceAfterMs(db)).toBe(DEFAULT_REBALANCE_MS);
 	});
 });
 
-describe("the switch that turns the window off", () => {
+describe("the switch that turns the periodic check off", () => {
 	test("it reads as on until it is turned off", () => {
 		const db = freshDb();
 		expect(getRebalanceAuto(db)).toBe(true);
@@ -220,8 +217,8 @@ describe("the switch that turns the window off", () => {
 		expect(rebalanceAfterMs(db)).toBe(2 * 3_600_000);
 		setRebalanceAuto(db, false);
 		expect(rebalanceAfterMs(db)).toBe(0);
-		// The length is kept, so turning the switch back on restores the window
-		// the user set rather than a default nobody chose.
+		// The interval is kept, so turning the switch back on restores what the
+		// user set rather than a default nobody chose.
 		setRebalanceAuto(db, true);
 		expect(rebalanceAfterMs(db)).toBe(2 * 3_600_000);
 	});

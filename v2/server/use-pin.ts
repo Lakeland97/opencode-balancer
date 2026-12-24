@@ -15,8 +15,9 @@ import { now } from "../core/time";
  * note and the trail, so every request starts on the picked target while it can
  * serve; a refusal inside the request then fails over from there in the usual
  * way. It outlives a reload and is not erased by an answer — only by another
- * pick, or by the credential proving it cannot serve — because it is an
- * instruction from the user, not a hint.
+ * pick, or by a primary request on a row that names the provider, which settles
+ * it whether it starts there or walks past it because the target cannot serve.
+ * Keeping a blocked pick would leave `pending` set forever and never hand over.
  */
 export type UsePin = { providerID: string; alias: string; at: number };
 

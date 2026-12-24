@@ -28,7 +28,7 @@ const chainTarget = object(
 		 * row is cut where it is.
 		 */
 		context: num,
-		/** Where that window came from: published, declared, assumed or unknown. */
+		/** Where that window came from: published, declared, assumed, manual or unknown. */
 		contextSource: str,
 		modelID: str,
 		/** The connector's own name for the model, empty when it published none. */
@@ -188,9 +188,10 @@ export const balancerDefinition = {
 		},
 		contextMode: {
 			input: empty,
-			// Whether a conversation at its limit is compacted or rolled to its
-			// newest turns, and how many tokens that rolling window keeps as typed;
-			// empty means the built-in 15k.
+			// Whether a conversation at its limit is compacted, rolled to its
+			// newest turns, or trimmed to the limit by dropping only its oldest
+			// turns; and how many tokens the rolling window keeps as typed, empty
+			// meaning the built-in 15k.
 			output: object({ keep: str, mode: str }, ["mode", "keep"]),
 		},
 		inUse: {
@@ -274,8 +275,6 @@ export const balancerDefinition = {
 							{
 								/** The credential's own name within the provider. */
 								alias: str,
-								/** Whether this provider may borrow windows from identical models elsewhere. */
-								assumeWindows: bool,
 								enabled: bool,
 								freeOnly: bool,
 								/** The provider's display name. */
@@ -286,7 +285,6 @@ export const balancerDefinition = {
 							[
 								"providerID",
 								"alias",
-								"assumeWindows",
 								"position",
 								"enabled",
 								"freeOnly",
@@ -301,22 +299,16 @@ export const balancerDefinition = {
 		},
 		rebalance: {
 			input: empty,
-			// Whether the periodic re-check runs at all, the length it waits
-			// between checks as the user typed it (empty means the built-in), and
-			// when a row next checks the head of its order (ms; 0 when nothing is
-			// counting down).
+			// The method names stay for compatibility with existing clients; the
+			// visible setting is "check every". `auto` is whether the periodic
+			// check of limited credentials runs at all, `value` is the interval
+			// as typed (empty means the built-in), and `nextAt` is when the next
+			// check is due (ms; 0 when nothing is counting down).
 			output: object({ auto: bool, nextAt: num, value: str }, [
 				"auto",
 				"nextAt",
 				"value",
 			]),
-		},
-		setAssumeWindows: {
-			input: object({ enabled: bool, providerID: str }, [
-				"providerID",
-				"enabled",
-			]),
-			output: result,
 		},
 		setBalancing: {
 			input: object({ enabled: bool }, ["enabled"]),
@@ -370,6 +362,14 @@ export const balancerDefinition = {
 			input: object({ enabled: bool }, ["enabled"]),
 			output: result,
 		},
+		setUnknownWindowMode: {
+			input: object({ mode: str }, ["mode"]),
+			output: result,
+		},
+		setUnknownWindowSize: {
+			input: object({ value: str }, ["value"]),
+			output: result,
+		},
 		status: {
 			input: empty,
 			output: object(
@@ -381,6 +381,12 @@ export const balancerDefinition = {
 				},
 				["balancing", "accounts", "providers", "limited"],
 			),
+		},
+		unknownWindow: {
+			input: empty,
+			// How windows no connector publishes are resolved: automatic borrowing
+			// from an identically named model, or one manual token size as typed.
+			output: object({ mode: str, value: str }, ["mode", "value"]),
 		},
 		use: { input: pair, output: result },
 	},

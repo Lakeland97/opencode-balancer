@@ -27,7 +27,6 @@ function account(providerID: string, alias: string): Account {
 function provider(providerID: string): Provider {
 	return {
 		alias: "a",
-		assumeWindows: false,
 		enabled: true,
 		freeOnly: false,
 		name: `Provider ${providerID}`,

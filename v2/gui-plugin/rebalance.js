@@ -1,4 +1,4 @@
-// Duration wording for the rebalance field and its countdown, copied from
+// Duration wording for the check-every field and its countdown, copied from
 // v2/core/rebalance.ts.
 
 const DEFAULT_REBALANCE_MS = 5 * 60 * 60_000;

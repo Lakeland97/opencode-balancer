@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 
 /**
  * Three facts routing learns as it works: which target a row last served, how
- * large a session's conversation has grown, and when the row next re-checks the
- * head of its order.
+ * large a session's conversation has grown, and when the periodic check of
+ * limited credentials last ran.
  *
  * Both used to live only in module memory, and editing any file reloads the
  * plugin: the panel's `in use` mark vanished on every reload, and a resumed
@@ -350,21 +350,68 @@ export function servedEntries(
 	return live.sort((left, right) => right.at - left.at);
 }
 
-const SINCE_PREFIX = "rebalance_since:";
+const CHECK_SINCE_KEY = "check_since";
+const LEGACY_SINCE_PREFIX = "rebalance_since:";
 
 /**
- * When this row last started a balance, in epoch milliseconds.
+ * When the last limited-credential check ran, in epoch milliseconds.
  *
- * The window is measured from here rather than from the last request: a
- * conversation that keeps talking must still give a cheaper target at the head
- * of the order a chance to serve again. The first route seeds it; the periodic
- * check moves it forward.
+ * The interval is measured from here rather than from the last request: a
+ * conversation that keeps talking must still let a credential parked for a
+ * quota window be probed again once that window has passed. The first route
+ * seeds it; a check moves it forward.
+ */
+export function readCheckSince(db: Database): number | undefined {
+	return readJSON<number>(db, CHECK_SINCE_KEY);
+}
+
+export function writeCheckSince(db: Database, at: number) {
+	writeRow(db, CHECK_SINCE_KEY, JSON.stringify(at));
+}
+
+/** Drop the check clock, which is what a changed order means. */
+export function clearCheckSince(db: Database) {
+	deleteRow(db, CHECK_SINCE_KEY);
+	// An older version kept one clock per row; a changed order clears those too
+	// so an upgrade cannot inherit an interval nobody chose.
+	try {
+		db.query<unknown, [string]>("DELETE FROM settings WHERE key LIKE ?").run(
+			`${LEGACY_SINCE_PREFIX}%`,
+		);
+	} catch {
+		// The global clock is already gone; a store that cannot be read has no
+		// pending check to report.
+	}
+}
+
+/**
+ * When the next check is due, or undefined when nothing is pending. A clock
+ * already past its window is not pending: the next request runs the check, and
+ * the countdown would otherwise claim a moment that has already gone.
+ */
+export function nextCheckDue(
+	db: Database,
+	window: number,
+	at: number = Date.now(),
+): number | undefined {
+	if (window <= 0) return undefined;
+	const since = readCheckSince(db);
+	if (since === undefined || !Number.isFinite(since)) return undefined;
+	const due = since + window;
+	return due > at ? due : undefined;
+}
+
+/**
+ * The per-row clock the earlier balance window kept. It is no longer what the
+ * check trigger reads, but the helpers stay exported for callers that still
+ * seed a legacy store, and `nextCheckAt` falls back to them when no global
+ * check clock exists.
  */
 export function readRebalanceSince(
 	db: Database,
 	familyKey: string,
 ): number | undefined {
-	return readJSON<number>(db, `${SINCE_PREFIX}${familyKey}`);
+	return readJSON<number>(db, `${LEGACY_SINCE_PREFIX}${familyKey}`);
 }
 
 export function writeRebalanceSince(
@@ -372,26 +419,19 @@ export function writeRebalanceSince(
 	familyKey: string,
 	at: number,
 ) {
-	writeRow(db, `${SINCE_PREFIX}${familyKey}`, JSON.stringify(at));
+	writeRow(db, `${LEGACY_SINCE_PREFIX}${familyKey}`, JSON.stringify(at));
 }
 
-/** Drop every row's clock, which is what a changed order means. */
 export function clearRebalanceSince(db: Database) {
 	try {
 		db.query<unknown, [string]>("DELETE FROM settings WHERE key LIKE ?").run(
-			`${SINCE_PREFIX}%`,
+			`${LEGACY_SINCE_PREFIX}%`,
 		);
 	} catch {
 		// The next request seeds a clock again.
 	}
 }
 
-/**
- * The soonest future re-check across every row, or undefined when none is
- * pending. A clock already past its window is not pending: the next request
- * rebalances it, and the countdown would otherwise claim a moment that has
- * already gone.
- */
 export function nextRebalanceDue(
 	db: Database,
 	window: number,
@@ -404,7 +444,7 @@ export function nextRebalanceDue(
 			.query<{ key: string; value: string }, [string]>(
 				"SELECT key, value FROM settings WHERE key LIKE ?",
 			)
-			.all(`${SINCE_PREFIX}%`);
+			.all(`${LEGACY_SINCE_PREFIX}%`);
 		for (const row of rows) {
 			const since = Number(row.value);
 			if (!Number.isFinite(since)) continue;

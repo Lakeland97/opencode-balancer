@@ -83,6 +83,9 @@ describe("GUI plugin helper copies", () => {
 			expect(pluginCopy.t(key)).toBe(coreCopy[key]);
 		}
 		expect(pluginCopy.t("missing-key")).toBe("missing-key");
+		expect(coreCopy.trim).toBe("trim to limit");
+		expect(pluginCopy.copy.trim).toBe("trim to limit");
+		expect(pluginCopy.t("trim")).toBe("trim to limit");
 	});
 
 	test("context readout arithmetic matches core", () => {
@@ -99,11 +102,33 @@ describe("GUI plugin helper copies", () => {
 			}
 		}
 		for (const value of ["", "15", "15k", "1m", "10%", "x", "0"]) {
-			expect(pluginContext.contextKeepTokens(value)).toBe(
-				coreContext.contextKeepTokens(value),
-			);
+			for (const real of [undefined, 0, 200_000, 350_000]) {
+				expect(pluginContext.contextKeepTokens(value, real)).toBe(
+					coreContext.contextKeepTokens(value, real),
+				);
+			}
 			expect(pluginContext.bufferTokens(value)).toBe(
 				coreContext.bufferTokens(value),
+			);
+		}
+		expect(pluginContext.contextKeepTokens("50%", 350_000)).toBe(175_000);
+		expect(pluginContext.contextKeepTokens("10%", 0)).toBe(0);
+		for (const value of [
+			"",
+			"200",
+			"200k",
+			"1m",
+			"0.5",
+			"10%",
+			"x",
+			"0",
+			"2m",
+		]) {
+			expect(pluginContext.unknownWindowTokens(value)).toBe(
+				coreContext.unknownWindowTokens(value),
+			);
+			expect(pluginContext.parseUnknownWindow(value)).toEqual(
+				coreContext.parseUnknownWindow(value),
 			);
 		}
 		for (const value of [
@@ -277,7 +302,8 @@ describe("GUI plugin helper copies", () => {
 		);
 	});
 
-	test("rebalance wording matches core", () => {
+	test("check-every wording matches core", () => {
+		expect(pluginCopy.copy.checkEvery).toBe("check every");
 		expect(pluginRebalance.DEFAULT_REBALANCE_MS).toBe(
 			coreRebalance.DEFAULT_REBALANCE_MS,
 		);
