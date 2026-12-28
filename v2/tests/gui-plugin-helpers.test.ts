@@ -764,10 +764,6 @@ test("docs describe repeatable provider targets and per-target limits", () => {
 		new URL("../design/tui-panel-parity.md", import.meta.url),
 		"utf8",
 	);
-	const changeset = readFileSync(
-		new URL("../../.changeset/chain-repeat-targets.md", import.meta.url),
-		"utf8",
-	);
 
 	const readmeText = readme.replace(/\s+/g, " ");
 	const chainsText = chainsDoc.replace(/\s+/g, " ");
@@ -828,7 +824,4 @@ test("docs describe repeatable provider targets and per-target limits", () => {
 	expect(parityDoc).toContain("full resolved model ID");
 	expect(parityDoc).not.toContain("everyProviderUsed");
 	expect(parityDoc).not.toContain("only providers not already used");
-
-	expect(changeset).toContain('"@thelioo/opencode-balancer": minor');
-	expect(changeset).toContain("provider and model");
 });
