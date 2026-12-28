@@ -7,25 +7,25 @@ const DEFAULT_PERCENT = 20;
 const MAX_PERCENT = 99;
 const MIN_COMPACT_BUFFER = 20_000;
 
-function isValidPercent(percent) {
+function isValidPercent(percent, allowZero = false) {
 	return (
 		percent !== undefined &&
 		Number.isFinite(percent) &&
-		percent > 0 &&
+		(allowZero ? percent >= 0 : percent > 0) &&
 		percent <= MAX_PERCENT
 	);
 }
 
-function parseSizeOrShare(value, subject) {
+function parseSizeOrShare(value, subject, allowZero = false) {
 	const trimmed = value.trim();
 	if (trimmed === "") return { ok: true, size: undefined };
 
 	const share = /^(\d+(?:\.\d+)?)%$/.exec(trimmed);
 	if (share) {
 		const percent = Number(share[1]);
-		if (!isValidPercent(percent)) {
+		if (!isValidPercent(percent, allowZero)) {
 			return {
-				message: `"${value}" is not a share from 1% to ${MAX_PERCENT}%.`,
+				message: `"${value}" is not a share from ${allowZero ? 0 : 1}% to ${MAX_PERCENT}%.`,
 				ok: false,
 			};
 		}
@@ -37,7 +37,7 @@ function parseSizeOrShare(value, subject) {
 		const unit = tokens[2] ? tokens[2].toLowerCase() : "k";
 		const scale = unit === "m" ? 1_000_000 : 1_000;
 		const count = Math.round(Number(tokens[1]) * scale);
-		if (count > 0 && count <= DECLARED_CONTEXT) {
+		if ((allowZero ? count >= 0 : count > 0) && count <= DECLARED_CONTEXT) {
 			return { ok: true, size: { tokens: count } };
 		}
 	}
@@ -49,7 +49,7 @@ function parseSizeOrShare(value, subject) {
 }
 
 function parseBuffer(value) {
-	return parseSizeOrShare(value, "buffer");
+	return parseSizeOrShare(value, "buffer", true);
 }
 
 function parseLimit(value) {
@@ -93,7 +93,9 @@ function compactionReserve(input) {
 	const requested =
 		input.buffer === undefined
 			? Math.max(Math.round(input.ceiling / 10), MIN_COMPACT_BUFFER)
-			: Math.max(measure(input.buffer, input.ceiling), MIN_COMPACT_BUFFER);
+			: measure(input.buffer, input.ceiling) <= 0
+				? 0
+				: Math.max(measure(input.buffer, input.ceiling), MIN_COMPACT_BUFFER);
 	return Math.min(requested, Math.round(input.ceiling / 4));
 }
 

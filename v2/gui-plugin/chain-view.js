@@ -12,6 +12,34 @@ function sameTarget(left, right) {
 	);
 }
 
+function targetRowKey(chainKey, providerID, modelID) {
+	return `${chainKey}:${providerID}:${modelID}`;
+}
+
+function targetRowLabel(target, expanded = false) {
+	if (expanded) return target.resolved;
+	const name = target.name || target.resolved;
+	const inUse = String(target.state ?? "")
+		.split(",")
+		.some((part) => part.trim() === "in use");
+	if (inUse && name !== target.resolved) {
+		return `${name} (${target.resolved})`;
+	}
+	return name;
+}
+
+function matchingTarget(targets, providerID, modelID) {
+	const providerTargets = targets.filter(
+		(target) => target.providerID === providerID,
+	);
+	if (modelID) {
+		return providerTargets.find(
+			(target) => target.modelID === modelID || target.resolved === modelID,
+		);
+	}
+	return providerTargets[0];
+}
+
 function sameChain(left, right) {
 	return (
 		left.key === right.key &&
@@ -58,4 +86,11 @@ function mergeChainRows(rows, next) {
 	return unchanged ? rows : merged;
 }
 
-module.exports = { mergeChainGroups, mergeChainRows, sameChain };
+module.exports = {
+	matchingTarget,
+	mergeChainGroups,
+	mergeChainRows,
+	sameChain,
+	targetRowKey,
+	targetRowLabel,
+};

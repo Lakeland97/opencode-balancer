@@ -99,9 +99,22 @@ function routeMarkers(input) {
 	return markers;
 }
 
+function useAction(pending) {
+	return pending
+		? {
+				help: "cancel the pending pick; the next request follows the order again",
+				label: "cancel",
+			}
+		: {
+				help: "serve this provider with this credential; picking a parked one clears its cooldown",
+				label: "use",
+			};
+}
+
 module.exports = {
 	credentialDetail,
 	formatAgo,
 	formatRollover,
 	routeMarkers,
+	useAction,
 };

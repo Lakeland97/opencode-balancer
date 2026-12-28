@@ -21,6 +21,78 @@ import { usePinFor } from "./use-pin";
 
 export type ChosenRoute = FamilyRoute & { account: Account };
 
+/**
+ * The exclusion key for one target on one credential.
+ *
+ * Legacy callers exclude a whole account (`p1/a`); the same credential may
+ * still be asked for another model of that provider, so a repeated-provider
+ * row excludes one model at a time with this target-qualified key.
+ */
+export function targetTriedKey(
+	providerID: string,
+	modelID: string | undefined,
+	alias: string,
+): string {
+	return modelID
+		? `${providerID}/${alias}#${modelID}`
+		: accountKey(providerID, alias);
+}
+
+/** Whether this route/credential pair was already tried in this walk. */
+function isExcluded(
+	exclude: ReadonlySet<string>,
+	providerID: string,
+	modelID: string | undefined,
+	alias: string,
+	freeVariantModelID?: string,
+): boolean {
+	if (exclude.has(accountKey(providerID, alias))) return true;
+	if (
+		modelID !== undefined &&
+		modelID !== "" &&
+		exclude.has(targetTriedKey(providerID, modelID, alias))
+	) {
+		return true;
+	}
+	if (
+		freeVariantModelID !== undefined &&
+		freeVariantModelID !== "" &&
+		exclude.has(targetTriedKey(providerID, freeVariantModelID, alias))
+	) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * The pinned targets for a remembered route: exact provider+model first
+ * (including a free spelling matching a paid route's free variant), then the
+ * provider's targets when no model id is known or none matches.
+ */
+export function pinnedTargetsFor<
+	T extends {
+		providerID: string;
+		modelID: string;
+		freeVariant?: { modelID: string };
+	},
+>(
+	targets: readonly T[],
+	remembered: { providerID: string; modelID?: string },
+): T[] {
+	const byProvider = targets.filter(
+		(target) => target.providerID === remembered.providerID,
+	);
+	if (remembered.modelID) {
+		const exact = byProvider.filter(
+			(target) =>
+				target.modelID === remembered.modelID ||
+				target.freeVariant?.modelID === remembered.modelID,
+		);
+		if (exact.length > 0) return exact;
+	}
+	return byProvider;
+}
+
 /** This provider's free spelling of the same model, or undefined if it has none. */
 function freeVariantOf(route: FamilyRoute): FamilyRoute | undefined {
 	const variant = route.freeVariant;
@@ -38,6 +110,97 @@ function freeVariantOf(route: FamilyRoute): FamilyRoute | undefined {
 }
 
 /**
+ * The actual targets one route offers this credential, in the order they are
+ * tried.
+ *
+ * Free-only is a hard capability: an unknown `free` is not free, so a route
+ * with no free sibling is skipped entirely rather than silently spending. A
+ * paid credential on an automatic row tries the same candidate group's free
+ * sibling first — never a farther variant or a lower version, which stay
+ * behind the provider's own closest paid candidate in its provider-priority
+ * slot; candidate class only orders routes within one provider.
+ */
+function targetsForAccount(
+	route: FamilyRoute,
+	account: Account,
+	automatic: boolean,
+): FamilyRoute[] {
+	if (account.freeOnly) {
+		if (route.free === true) return [route];
+		const free = freeVariantOf(route);
+		return free ? [free] : [];
+	}
+	if (automatic && route.free !== true) {
+		const free = freeVariantOf(route);
+		return free ? [free, route] : [route];
+	}
+	return [route];
+}
+
+/** One actual target, with the checks that are about the target itself. */
+function resolveTarget(
+	db: Database,
+	target: FamilyRoute,
+	account: Account,
+	minContext?: number,
+): ChosenRoute | undefined {
+	// A provider that has refused this exact model will refuse it again until the
+	// mark lapses: the catalogue cannot know a plan, so the answer has to. The
+	// mark is per pair, which keeps one refused model from hiding the rest of the
+	// provider's row.
+	if (modelUnavailable(db, target.providerID, target.modelID)) return undefined;
+	// A conversation already larger than this target's window cannot be sent
+	// there: the provider would reject the whole request. The row reports one
+	// large window, so nothing else stops a failover from walking into a
+	// smaller sibling of the same model.
+	if (
+		minContext !== undefined &&
+		minContext > 0 &&
+		typeof target.context === "number" &&
+		target.context > 0 &&
+		target.context < minContext
+	) {
+		return undefined;
+	}
+	return { ...target, account };
+}
+
+/**
+ * The first actual target of one route that this credential may use.
+ *
+ * Automatic rows check exclusion per actual candidate (`freeVariant` first,
+ * then the paid route), so an excluded free candidate falls through to its paid
+ * sibling on the same credential; stored rows keep the route-level check that
+ * also names the free spelling.
+ */
+function pickFromRoute(
+	db: Database,
+	route: FamilyRoute,
+	account: Account,
+	automatic: boolean,
+	exclude: ReadonlySet<string>,
+	minContext?: number,
+): ChosenRoute | undefined {
+	const freeVariantModelID = automatic ? undefined : route.freeVariant?.modelID;
+	for (const target of targetsForAccount(route, account, automatic)) {
+		if (
+			isExcluded(
+				exclude,
+				route.providerID,
+				target.modelID,
+				account.alias,
+				freeVariantModelID,
+			)
+		) {
+			continue;
+		}
+		const chosen = resolveTarget(db, target, account, minContext);
+		if (chosen) return chosen;
+	}
+	return undefined;
+}
+
+/**
  * The order a row walks, with the user's pick at its head.
  *
  * `use` is an instruction about where the trail starts, not a filter: the list
@@ -46,34 +209,67 @@ function freeVariantOf(route: FamilyRoute): FamilyRoute | undefined {
  * (or already first) leaves the order alone; a pick that cannot serve is skipped
  * by the health checks and the walk continues from its place.
  */
+function rotateProviderFirst<T extends { providerID: string }>(
+	routes: readonly T[],
+	providerID: string,
+): T[] {
+	const pinned = routes.filter((route) => route.providerID === providerID);
+	if (pinned.length === 0) return routes.slice();
+	return [
+		...pinned,
+		...routes.filter((route) => route.providerID !== providerID),
+	];
+}
+
 function withPickAtHead(db: Database, family: ModelFamily): ModelFamily {
 	const pin = usePinFor(db);
 	if (!pin) return family;
-	const chain = resolveChain(db, family);
-	const index = chain.findIndex((route) => route.providerID === pin.providerID);
+	if (family.stored) {
+		const chain = resolveChain(db, family);
+		const index = chain.findIndex(
+			(route) => route.providerID === pin.providerID,
+		);
+		if (index <= 0) return family;
+		return {
+			...family,
+			stored: true,
+			targets: [...chain.slice(index), ...chain.slice(0, index)],
+		};
+	}
+	const index = family.targets.findIndex(
+		(route) => route.providerID === pin.providerID,
+	);
 	if (index <= 0) return family;
+	// An automatic row stays automatic: the pick rotates the pinned provider's
+	// candidates to the front without turning the walk into stored route-major
+	// order. The account partition in `walkCredentialOrder` is what actually
+	// heads the provider; this keeps direct route walks consistent.
 	return {
 		...family,
-		stored: true,
-		targets: [...chain.slice(index), ...chain.slice(0, index)],
+		routes: rotateProviderFirst(family.routes, pin.providerID),
+		targets: rotateProviderFirst(family.targets, pin.providerID),
 	};
 }
 
 /**
  * The next target able to answer for this row.
  *
- * The credential — not the provider — is what is tried and parked, which is why
- * `exclude` holds credential keys: two credentials on one provider are two
- * chances to answer, and a failure on the first must not write off the second.
+ * `exclude` holds credential keys (`provider/alias`) and target-qualified keys
+ * (`provider/alias#modelID`): two credentials on one provider are two chances to
+ * answer, and a row may repeat a provider for distinct models, so a failure on
+ * one model must not write off the provider's next model on the same credential.
+ * Legacy account keys still exclude every model of that credential.
  * Limited, disabled, withdrawn and excluded credentials are skipped, which is
  * what makes a retry hop forward instead of repeating the same one.
  *
  * A hand-built row *is* an order of providers, so it is walked as written and
- * each provider's credentials are tried in the balancer's order within it. A row
- * in automatic order has no order of its own, so it follows the credential order
- * itself — the same list the panel shows, which makes `↑ ↓` mean what it looks
- * like it means and lifting a credential above another provider's move it above
- * that provider.
+ * each provider's credentials are tried in the balancer's order within it. An
+ * automatic row is provider/credential-priority authoritative: providers and
+ * accounts are walked in the credential order the panel shows, and each
+ * provider contributes its closest candidate class first. Candidate class only
+ * orders routes inside one provider, never the providers across the row. A
+ * `use` pick still heads the trail by trying the pinned provider before that
+ * remaining provider-priority walk.
  *
  * Free-only is a property of the credential, so a credential the user keeps no
  * credits on is pointed at its provider's own free spelling of the model when
@@ -92,7 +288,14 @@ export function chooseRouteForRequest(
 	const ordered = withPickAtHead(db, family);
 	return ordered.stored
 		? walkStoredChain(db, ordered, exclude, false, minContext)
-		: walkCredentialOrder(db, ordered, exclude, false, minContext);
+		: walkCredentialOrder(
+				db,
+				ordered,
+				exclude,
+				false,
+				minContext,
+				usePinFor(db)?.providerID,
+			);
 }
 
 /**
@@ -116,41 +319,10 @@ export function routeForAccount(
 			route.providerID === account.providerID && route.available !== false,
 	);
 	for (const route of routes) {
-		const chosen = targetFor(db, route, account);
+		const chosen = pickFromRoute(db, route, account, !family.stored, new Set());
 		if (chosen) return chosen;
 	}
 	return undefined;
-}
-
-/** The route to send for one credential, or undefined if free-only blocks it. */
-function targetFor(
-	db: Database,
-	route: FamilyRoute,
-	account: Account,
-	minContext?: number,
-): ChosenRoute | undefined {
-	const target =
-		route.free === false && account.freeOnly ? freeVariantOf(route) : route;
-	if (!target) return undefined;
-	// A provider that has refused this exact model will refuse it again until the
-	// mark lapses: the catalogue cannot know a plan, so the answer has to. The
-	// mark is per pair, which keeps one refused model from hiding the rest of the
-	// provider's row.
-	if (modelUnavailable(db, target.providerID, target.modelID)) return undefined;
-	// A conversation already larger than this target's window cannot be sent
-	// there: the provider would reject the whole request. The row reports one
-	// large window, so nothing else stops a failover from walking into a
-	// smaller sibling of the same model.
-	if (
-		minContext !== undefined &&
-		minContext > 0 &&
-		typeof target.context === "number" &&
-		target.context > 0 &&
-		target.context < minContext
-	) {
-		return undefined;
-	}
-	return { ...target, account };
 }
 
 function walkStoredChain(
@@ -166,8 +338,14 @@ function walkStoredChain(
 			? enabledAccounts(db, route.providerID)
 			: healthyAccounts(db, route.providerID);
 		for (const account of accounts) {
-			if (exclude.has(accountKey(route.providerID, account.alias))) continue;
-			const chosen = targetFor(db, route, account, minContext);
+			const chosen = pickFromRoute(
+				db,
+				route,
+				account,
+				false,
+				exclude,
+				minContext,
+			);
 			if (chosen) return chosen;
 		}
 	}
@@ -180,21 +358,65 @@ function walkCredentialOrder(
 	exclude: ReadonlySet<string>,
 	includeParked = false,
 	minContext?: number,
+	pinProvider?: string,
 ): ChosenRoute | undefined {
-	const byProvider = new Map(
-		family.targets.map((route) => [route.providerID, route]),
-	);
 	const accounts = includeParked
 		? enabledAccountsInOrder(db)
 		: healthyAccountsInOrder(db);
-	for (const account of accounts) {
-		if (exclude.has(accountKey(account.providerID, account.alias))) continue;
-		const route = byProvider.get(account.providerID);
-		if (!route || route.available === false) continue;
-		const chosen = targetFor(db, route, account, minContext);
-		if (chosen) return chosen;
+	const walk = (
+		routes: readonly FamilyRoute[],
+		accountOrder: readonly Account[],
+	): ChosenRoute | undefined => {
+		const byProvider = new Map<string, FamilyRoute[]>();
+		for (const route of routes) {
+			const list = byProvider.get(route.providerID) ?? [];
+			list.push(route);
+			byProvider.set(route.providerID, list);
+		}
+		for (const providerRoutes of byProvider.values()) {
+			providerRoutes.sort(
+				(left, right) =>
+					(left.candidateClass ?? 0) - (right.candidateClass ?? 0),
+			);
+		}
+		// Provider/credential priority is authoritative: accounts keep the
+		// panel's order, and one account tries its provider's routes (closest
+		// candidate class first) before the next account or provider.
+		for (const account of accountOrder) {
+			const providerRoutes = byProvider.get(account.providerID);
+			if (!providerRoutes) continue;
+			for (const route of providerRoutes) {
+				if (route.available === false) continue;
+				const chosen = pickFromRoute(
+					db,
+					route,
+					account,
+					true,
+					exclude,
+					minContext,
+				);
+				if (chosen) return chosen;
+			}
+		}
+		return undefined;
+	};
+
+	// A use pick heads the trail: its provider's candidates are tried across
+	// that provider's accounts first (closest candidate class first inside the
+	// pin), then the remaining provider-priority walk skips the provider
+	// already tried.
+	if (pinProvider) {
+		const pinned = walk(
+			family.targets.filter((route) => route.providerID === pinProvider),
+			accounts.filter((account) => account.providerID === pinProvider),
+		);
+		if (pinned) return pinned;
+		return walk(
+			family.targets.filter((route) => route.providerID !== pinProvider),
+			accounts,
+		);
 	}
-	return undefined;
+	return walk(family.targets, accounts);
 }
 
 /**
@@ -244,27 +466,47 @@ export function chooseLastServed(
 		? resolveChain(db, family)
 		: sortRoutes(family.targets, db);
 	// The row may hold the same provider under two ids (a paid and a free
-	// spelling); the note names the one that answered, so prefer it and fall back
-	// to the provider alone.
+	// spelling), and may repeat a provider for distinct models; the note names
+	// the one that answered, so prefer the exact model or its free variant and
+	// fall back to the provider alone.
 	const route =
 		routes.find(
 			(entry) =>
 				entry.providerID === served.providerID &&
-				entry.modelID === served.modelID,
+				(entry.modelID === served.modelID ||
+					entry.freeVariant?.modelID === served.modelID),
 		) ?? routes.find((entry) => entry.providerID === served.providerID);
 	if (!route) return undefined;
-	// The credential that answered last, when it is still enabled and not already
-	// spent in this walk; otherwise another credential of the same provider,
-	// because the target is the same model and any key left is worth an attempt.
-	const accounts = enabledAccounts(db, route.providerID).filter(
-		(entry) => !exclude.has(accountKey(entry.providerID, entry.alias)),
-	);
-	const account =
-		accounts.find((entry) => entry.alias === served.alias) ?? accounts[0];
-	if (!account) return undefined;
-	const target =
-		route.free === false && account.freeOnly ? freeVariantOf(route) : route;
-	return target ? { ...target, account } : undefined;
+	// The credential that answered last first, then another credential of the
+	// same provider, because the target is the same model and any key left is
+	// worth an attempt.
+	const accounts = enabledAccounts(db, route.providerID);
+	const preferred = [
+		...accounts.filter((entry) => entry.alias === served.alias),
+		...accounts.filter((entry) => entry.alias !== served.alias),
+	];
+	for (const account of preferred) {
+		// This is the fail-open answer: the refusal mark is a prediction too,
+		// and the one fact the balancer has is that this target answered before.
+		const freeVariantModelID = family.stored
+			? route.freeVariant?.modelID
+			: undefined;
+		for (const target of targetsForAccount(route, account, !family.stored)) {
+			if (
+				isExcluded(
+					exclude,
+					route.providerID,
+					target.modelID,
+					account.alias,
+					freeVariantModelID,
+				)
+			) {
+				continue;
+			}
+			return { ...target, account };
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -288,13 +530,8 @@ export function chooseLargestTarget(
 	candidates.sort((left, right) => (right.context ?? 0) - (left.context ?? 0));
 	for (const route of candidates) {
 		for (const account of enabledAccounts(db, route.providerID)) {
-			const key = accountKey(route.providerID, account.alias);
-			if (exclude.has(key)) continue;
-			const target =
-				route.free === false && account.freeOnly ? freeVariantOf(route) : route;
-			if (!target) continue;
-			if (modelUnavailable(db, target.providerID, target.modelID)) continue;
-			return { ...target, account };
+			const chosen = pickFromRoute(db, route, account, !family.stored, exclude);
+			if (chosen) return chosen;
 		}
 	}
 	return undefined;
@@ -337,8 +574,7 @@ export function chooseTrimTarget(
 		.sort((left, right) => (right.context ?? 0) - (left.context ?? 0));
 	for (const route of candidates) {
 		for (const account of healthyAccounts(db, route.providerID)) {
-			if (exclude.has(accountKey(route.providerID, account.alias))) continue;
-			const chosen = targetFor(db, route, account);
+			const chosen = pickFromRoute(db, route, account, !family.stored, exclude);
 			if (chosen) return chosen;
 		}
 	}
@@ -410,10 +646,27 @@ export function chooseRouteAtAnyCost(
 		: sortRoutes(ordered.targets, db);
 	for (const route of routes) {
 		for (const account of enabledAccounts(db, route.providerID)) {
-			if (exclude.has(accountKey(route.providerID, account.alias))) continue;
-			const target =
-				route.free === false && account.freeOnly ? freeVariantOf(route) : route;
-			if (target) return { ...target, account };
+			// This walk ignores the refusal and availability marks on purpose:
+			// an attempt is the only thing that can produce an answer or a
+			// refusal in the provider's own words. The free-only predicate still
+			// applies, so a free-limited credential is never spent here.
+			const freeVariantModelID = ordered.stored
+				? route.freeVariant?.modelID
+				: undefined;
+			for (const target of targetsForAccount(route, account, !ordered.stored)) {
+				if (
+					isExcluded(
+						exclude,
+						route.providerID,
+						target.modelID,
+						account.alias,
+						freeVariantModelID,
+					)
+				) {
+					continue;
+				}
+				return { ...target, account };
+			}
 		}
 	}
 	return undefined;

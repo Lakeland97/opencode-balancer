@@ -31,7 +31,7 @@ export type ContextState = { value: string };
 export type BufferState = { enforce: string; value: string };
 /** The context mode (`compact`, `rolling` or `trim`) and the rolling keep as typed. */
 export type ContextModeState = { keep: string; mode: string };
-/** The global unknown-window mode (`auto` or `manual`) and manual size as typed. */
+/** The global unknown-window mode (`auto`, `largest`, `smallest` or `manual`) and custom size as typed. */
 export type UnknownWindowState = { mode: string; value: string };
 export type RebalanceState = {
 	auto: boolean;

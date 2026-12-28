@@ -9,17 +9,22 @@
  * what the user asked for: keep the conversation running on the model that can
  * still answer it.
  *
- * The cut is by turn, never by message. A turn starts at a user message and
- * carries everything after it until the next user message — an assistant reply,
- * its tool calls and their results. Dropping from a turn boundary keeps those
+ * The cut prefers whole turns. A turn starts at a user message and carries
+ * everything after it until the next user message — an assistant reply, its
+ * tool calls and their results. Dropping from a turn boundary keeps those
  * pairs together, which is the one thing a conversation cannot survive losing:
  * a tool result whose call is gone is rejected outright by every provider.
  *
+ * An agentic turn can grow past the window by itself, though: one user prompt
+ * followed by hundreds of assistant/tool steps. When the newest turn alone is
+ * still over budget, its oldest complete assistant/tool exchanges are dropped
+ * instead, keeping the opening user message and the newest exchange (with each
+ * call still paired to its result).
+ *
  * The instructions at the head are not conversation: leading system/developer
- * messages are always kept, and the newest turn is always kept even when it
- * alone is larger than the window. A request that cannot be made small enough is
- * sent as it is; the provider then names the real limit, which is more use to
- * the user than a conversation silently emptied.
+ * messages are always kept. The newest exchange is always kept even when it
+ * alone is larger than the window; if no safe cut can make the request fit, it
+ * is sent as it is.
  */
 
 /** Characters per token, the same rough ratio the rest of the balancer uses. */
@@ -29,7 +34,7 @@ const CHARS_PER_TOKEN = 4;
 const INSTRUCTION_ROLES = new Set(["developer", "system"]);
 
 export type FittedConversation = {
-	/** How many messages were removed from the head. */
+	/** How many messages were removed. */
 	dropped: number;
 	/** The messages that remain, instructions included. */
 	messages: unknown[];
@@ -134,10 +139,61 @@ export function trimOldestTurns(
 
 	// Nothing before the first turn can go: the conversation already starts at a
 	// turn boundary and fits no better by removing instructions.
-	if (start <= lead) return undefined;
+	const normal: FittedConversation | undefined =
+		start > lead
+			? {
+					dropped: start - lead,
+					messages: [...messages.slice(0, lead), ...messages.slice(start)],
+				}
+			: undefined;
+	if (costFrom(start) <= budgetTokens) return normal;
 
+	// An agentic turn can grow past the window on its own: one user prompt
+	// followed by hundreds of assistant/tool steps. Whole-turn cutting can only
+	// keep that newest turn we are already answering, so drop its oldest
+	// complete steps instead — keeping the opening user message and each tool
+	// call with its results — rather than sending an over-limit request the
+	// provider rejects and the host answers by compacting.
+	const newest = turns[turns.length - 1] ?? -1;
+	if (newest < 0) return normal;
+	const fixedCost = fixed + instructions;
+	const remaining = budgetTokens - fixedCost - (sizes[newest] ?? 0);
+	const units: Array<{ start: number; end: number; tokens: number }> = [];
+	let current: { start: number; end: number; tokens: number } | undefined;
+	for (let index = newest + 1; index < messages.length; index += 1) {
+		const message = messages[index];
+		if (roleOf(message) === "assistant" || !current) {
+			if (current) units.push(current);
+			current = {
+				end: index + 1,
+				start: index,
+				tokens: sizes[index] ?? 0,
+			};
+		} else {
+			current.end = index + 1;
+			current.tokens += sizes[index] ?? 0;
+		}
+	}
+	if (current) units.push(current);
+	if (units.length === 0) return normal;
+
+	let keepFrom = units.length - 1;
+	let kept = units[keepFrom]?.tokens ?? 0;
+	for (let index = units.length - 2; index >= 0; index -= 1) {
+		const unit = units[index];
+		if (!unit || kept + unit.tokens > remaining) break;
+		kept += unit.tokens;
+		keepFrom = index;
+	}
+	const first = units[keepFrom];
+	if (!first || first.start <= newest + 1) return normal;
+	const trimmed = [
+		...messages.slice(0, lead),
+		messages[newest],
+		...messages.slice(first.start),
+	];
 	return {
-		dropped: start - lead,
-		messages: [...messages.slice(0, lead), ...messages.slice(start)],
+		dropped: messages.length - trimmed.length,
+		messages: trimmed,
 	};
 }

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import {
 	readBuffer,
 	readBufferEnforcement,
+	readBufferSpec,
 	readContextKeep,
 	readContextKeepTokens,
 	readContextMode,
@@ -62,6 +63,16 @@ describe("setting writes", () => {
 		expect(readBuffer(db)).toBe("20");
 		expect(readBufferEnforcement(db)).toBe("necessary");
 		expect(writeBufferEnforcement(db, "sometimes").ok).toBe(false);
+	});
+
+	test("a zero buffer writes, so rolling and trim can opt out of the reserve", () => {
+		const db = freshDb();
+		expect(writeContextBuffer(db, "0")).toEqual({
+			message: "the compaction buffer is 0.",
+			ok: true,
+		});
+		expect(readBuffer(db)).toBe("0");
+		expect(readBufferSpec(db)).toEqual({ tokens: 0 });
 	});
 	test("a check-every length sets the switch, zero shuts it, and logs the new wording", () => {
 		const db = freshDb();
@@ -203,46 +214,84 @@ describe("setting writes", () => {
 		expect(readContextKeep(db)).toBeUndefined();
 		expect(readContextKeepTokens(db)).toBe(15_000);
 	});
-	test("the unknown-window mode writes and refuses anything else", () => {
+	test("the unknown-window mode accepts four exact values and refuses anything else", () => {
 		const db = freshDb();
-		expect(writeUnknownWindowMode(db, "auto")).toEqual({
-			message:
-				"Unpublished windows borrow the smallest published window from an identically named model on another provider.",
-			ok: true,
-		});
+		const expected = {
+			auto: {
+				log: "unpublished windows use dynamic (auto)",
+				message:
+					"Unpublished windows use dynamic (auto): the published window most providers agree on, smallest on a tie.",
+			},
+			largest: {
+				log: "unpublished windows borrow the largest published window",
+				message:
+					"Unpublished windows borrow the largest published window from an identically named model on another provider.",
+			},
+			manual: {
+				log: "unpublished windows use one custom size",
+				message:
+					"Unpublished windows use one custom size; no size is stored yet.",
+			},
+			smallest: {
+				log: "unpublished windows borrow the smallest published window",
+				message:
+					"Unpublished windows borrow the smallest published window from an identically named model on another provider.",
+			},
+		};
 		expect(readUnknownWindowMode(db)).toBe("auto");
-		expect(writeUnknownWindowMode(db, "manual")).toEqual({
-			message:
-				"Unpublished windows use one manual size; no size is stored yet.",
-			ok: true,
-		});
-		expect(readUnknownWindowMode(db)).toBe("manual");
-		expect(readLog().at(-1)).toMatchObject({
-			kind: "config",
-			text: "unpublished windows use one manual size",
-		});
+		for (const mode of ["auto", "largest", "smallest", "manual"] as const) {
+			expect(writeUnknownWindowMode(db, mode)).toEqual({
+				message: expected[mode].message,
+				ok: true,
+			});
+			expect(readUnknownWindowMode(db)).toBe(mode);
+			expect(readLog().at(-1)).toMatchObject({
+				kind: "config",
+				text: expected[mode].log,
+			});
+		}
 
 		const before = readLog().length;
 		expect(writeUnknownWindowMode(db, "sometimes").ok).toBe(false);
+		expect(writeUnknownWindowMode(db, "custom").ok).toBe(false);
 		expect(readUnknownWindowMode(db)).toBe("manual");
 		expect(readLog()).toHaveLength(before);
 	});
-	test("the manual unknown window writes a size, reports tokens, and clears", () => {
+	test("the custom unknown window writes a size, reports tokens, survives mode switches, and clears", () => {
 		const db = freshDb();
 		expect(writeUnknownWindowSize(db, "200")).toEqual({
-			message: "The manual size for unpublished windows is 200k tokens.",
+			message: "The custom size for unpublished windows is 200k tokens.",
 			ok: true,
 		});
 		expect(readUnknownWindowSize(db)).toBe("200");
 		expect(readUnknownWindowTokens(db)).toBe(200_000);
 		expect(readLog().at(-1)).toMatchObject({
 			kind: "config",
-			text: "the manual size for unpublished windows is 200k tokens",
+			text: "the custom size for unpublished windows is 200k tokens",
 		});
 		expect(writeUnknownWindowMode(db, "manual")).toEqual({
-			message: "Unpublished windows use the manual size (200k).",
+			message: "Unpublished windows use the custom size (200k).",
 			ok: true,
 		});
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "unpublished windows use the custom size (200k)",
+		});
+
+		expect(writeUnknownWindowMode(db, "largest")).toEqual({
+			message:
+				"Unpublished windows borrow the largest published window from an identically named model on another provider.",
+			ok: true,
+		});
+		expect(readUnknownWindowMode(db)).toBe("largest");
+		expect(readUnknownWindowSize(db)).toBe("200");
+		expect(writeUnknownWindowMode(db, "smallest")).toEqual({
+			message:
+				"Unpublished windows borrow the smallest published window from an identically named model on another provider.",
+			ok: true,
+		});
+		expect(readUnknownWindowMode(db)).toBe("smallest");
+		expect(readUnknownWindowSize(db)).toBe("200");
 
 		const before = readLog().length;
 		expect(writeUnknownWindowSize(db, "10%").ok).toBe(false);
@@ -250,8 +299,12 @@ describe("setting writes", () => {
 		expect(readLog()).toHaveLength(before);
 
 		expect(writeUnknownWindowSize(db, "")).toEqual({
-			message: "The manual size for unpublished windows is unset.",
+			message: "The custom size for unpublished windows is unset.",
 			ok: true,
+		});
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "the custom size for unpublished windows is unset",
 		});
 		expect(readUnknownWindowSize(db)).toBeUndefined();
 		expect(readUnknownWindowTokens(db)).toBeUndefined();

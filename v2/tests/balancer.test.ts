@@ -9,7 +9,7 @@ import {
 	saveAccount,
 	setActiveAccount,
 } from "../core/accounts";
-import { getStoredChain } from "../core/chains";
+import { getStoredChain, saveChain } from "../core/chains";
 import { getBalancingEnabled, setBalancingEnabled } from "../core/priority";
 import { migrate } from "../core/schema";
 import { now } from "../core/time";
@@ -253,28 +253,139 @@ describe("chain commands", () => {
 		expect(reply).toContain("[in use]");
 	});
 
-	test("chain add appends a foreign model and refuses a duplicate provider", async () => {
+	test("chain add allows a second model from the same provider and rejects an exact duplicate", async () => {
 		const db = freshDb();
 		saveAccount(db, "p1", "a", apiAuth("k1"));
 		saveAccount(db, "p2", "a", apiAuth("k2"));
 		const ctx = commandCtx([
-			connectorModel("p1", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
-			connectorModel("p2", "mimo-v2.6-flash", "MiMo V2.6 Flash"),
+			connectorModel("p1", "m1", "M1"),
+			connectorModel("p1", "m2", "M2"),
+			connectorModel("p2", "m1", "P2 M1"),
+			connectorModel("p2", "m2", "P2 M2"),
 		]);
 
 		const added = await runCommand({
 			ctx,
 			db,
-			raw: "chain deepseek-v4.1-flash add p2 mimo-v2.6-flash",
+			raw: "chain m1 add p1 m2",
 		});
-		expect(added).toContain("p2");
+		expect(added).toContain("Added p1 m2");
+		expect(
+			getStoredChain(db, "m1")?.targets.map(
+				(target) => `${target.providerID}:${target.modelID}`,
+			),
+		).toContain("p1:m2");
 
 		const duplicate = await runCommand({
 			ctx,
 			db,
-			raw: "chain deepseek-v4.1-flash add p2 mimo-v2.6-flash",
+			raw: "chain m1 add p1 m2",
 		});
 		expect(duplicate.toLowerCase()).toContain("already");
+
+		await runCommand({ ctx, db, raw: "create p2 m2" });
+		const second = await runCommand({
+			ctx,
+			db,
+			raw: "chain m2 add p1 m2",
+		});
+		expect(second).toContain("Added p1 m2");
+		expect(
+			getStoredChain(db, "m2")?.targets.map(
+				(target) => `${target.providerID}:${target.modelID}`,
+			),
+		).toEqual(["p2:m2", "p1:m2"]);
+	});
+
+	test("chain remove/up/down accept optional model and reject ambiguous provider-only", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		saveAccount(db, "p2", "a", apiAuth("k2"));
+		const ctx = commandCtx([
+			connectorModel("p1", "m1", "M1"),
+			connectorModel("p1", "m2", "M2"),
+			connectorModel("p2", "m1", "P2 M1"),
+		]);
+		saveChain(db, {
+			familyKey: "m1",
+			label: "M1",
+			package: PACKAGE,
+			targets: [
+				{ baseURL: "https://p1.invalid/v1", modelID: "m1", providerID: "p1" },
+				{ baseURL: "https://p1.invalid/v1", modelID: "m2", providerID: "p1" },
+				{ baseURL: "https://p2.invalid/v1", modelID: "m1", providerID: "p2" },
+			],
+		});
+		const keys = () =>
+			getStoredChain(db, "m1")?.targets.map(
+				(target) => `${target.providerID}:${target.modelID}`,
+			);
+
+		const ambiguous = await runCommand({
+			ctx,
+			db,
+			raw: "chain m1 remove p1",
+		});
+		expect(ambiguous).toContain("Name the model");
+		expect(keys()).toEqual(["p1:m1", "p1:m2", "p2:m1"]);
+
+		await runCommand({ ctx, db, raw: "chain m1 up p1 m2" });
+		expect(keys()).toEqual(["p1:m2", "p1:m1", "p2:m1"]);
+
+		await runCommand({ ctx, db, raw: "chain m1 up p2" });
+		expect(keys()).toEqual(["p1:m2", "p2:m1", "p1:m1"]);
+		await runCommand({ ctx, db, raw: "chain m1 down p2" });
+		expect(keys()).toEqual(["p1:m2", "p1:m1", "p2:m1"]);
+
+		await runCommand({ ctx, db, raw: "chain m1 remove p1 m1" });
+		expect(keys()).toEqual(["p1:m2", "p2:m1"]);
+
+		const missing = await runCommand({
+			ctx,
+			db,
+			raw: "chain m1 up p1 missing",
+		});
+		expect(missing).toContain('No p1 chain target matches "missing".');
+		expect(keys()).toEqual(["p1:m2", "p2:m1"]);
+
+		await runCommand({ ctx, db, raw: "chain m1 remove p1 m2" });
+		expect(keys()).toEqual(["p2:m1"]);
+
+		const last = await runCommand({ ctx, db, raw: "chain m1 remove p2" });
+		expect(last.toLowerCase()).toContain("last");
+		expect(keys()).toEqual(["p2:m1"]);
+	});
+
+	test("chain detail shows provider and model identity for repeated providers", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		const ctx = commandCtx([
+			connectorModel("p1", "m1", "M1"),
+			connectorModel("p1", "m2", "M2"),
+		]);
+		saveChain(db, {
+			familyKey: "m1",
+			label: "M1",
+			package: PACKAGE,
+			targets: [
+				{ baseURL: "https://p1.invalid/v1", modelID: "m1", providerID: "p1" },
+				{ baseURL: "https://p1.invalid/v1", modelID: "m2", providerID: "p1" },
+			],
+		});
+
+		const reply = await runCommand({ ctx, db, raw: "chain m1" });
+		expect(reply).toContain("p1 m1");
+		expect(reply).toContain("p1 m2");
+		expect(reply).toContain("[available]");
+	});
+
+	test("chain help documents optional model targeting", async () => {
+		const db = freshDb();
+		const help = await runCommand({ ctx: {} as never, db, raw: "help" });
+		expect(help).toContain("remove|up|down <provider> [model]");
+		expect(help).toContain(
+			"may be omitted only when the provider appears once",
+		);
 	});
 
 	test("chain remove drops one target and refuses the last", async () => {

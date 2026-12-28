@@ -6,7 +6,13 @@ import {
 	getStoredChain,
 	moveTarget,
 	moveTargetTo,
+	resolveTargetIndex,
+	sameWire,
 	saveChain,
+	WIRE_FAMILIES,
+	wireFamilyOf,
+	wireGroupTag,
+	wireLabelTag,
 } from "../core/chains";
 import { readModelLimit } from "../core/context";
 import {
@@ -20,13 +26,90 @@ import {
 	loadCatalog,
 	type ModelFamily,
 	resolveChain,
+	sortRoutes,
 } from "./connectors";
 import { modelUnavailable } from "./model-availability";
 import { servedFor } from "./route-memory";
 import { enabledAccounts } from "./selection";
 import { usePinFor } from "./use-pin";
 
+export { sameWire, WIRE_FAMILIES, wireFamilyOf, wireGroupTag, wireLabelTag };
+
 const DEFAULT_CHAIN_PACKAGE = "@opencode/ai/providers/openai-compatible";
+
+/**
+ * One model a provider can serve for a chain edit, whether it came from the
+ * host's declared model list or from the live catalog's family routes (which
+ * include a provider's published/remote catalogue rows). Both the GUI's
+ * "add target" list and the chain writes resolve against this merged view, so
+ * a declared-only or remote-catalogue provider like Deep Infra can be picked
+ * and added even when `ctx.model.list()` never mentioned it.
+ */
+export type RoutableCandidate = {
+	baseURL: string;
+	context?: number;
+	modelID: string;
+	name: string;
+	package: string;
+};
+
+/**
+ * Every model the provider can route, merged from `ctx.model.list()` and the
+ * catalog's family routes for that provider. Declared host rows come first;
+ * catalog routes then fill in what the host did not list (remote catalogue
+ * entries, providers with no declared models). Deduplicated by model id and
+ * wire package, and only rows with a usable base URL are routable.
+ */
+export async function routableModelsFor(
+	ctx: Context,
+	db: Database,
+	providerID: string,
+): Promise<RoutableCandidate[]> {
+	const candidates: RoutableCandidate[] = [];
+	const seen = new Set<string>();
+	const add = (candidate: RoutableCandidate) => {
+		if (!candidate.modelID || !candidate.baseURL) return;
+		const key = `${candidate.modelID}\u0000${candidate.package}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		candidates.push(candidate);
+	};
+	const list = await ctx.model.list();
+	for (const model of list.data) {
+		if (model.providerID !== providerID) continue;
+		if (model.type && model.type !== "chat") continue;
+		if (model.enabled === false) continue;
+		const baseURL = model.settings?.baseURL;
+		if (typeof baseURL !== "string") continue;
+		add({
+			baseURL,
+			context: model.limit?.context,
+			modelID: model.modelID,
+			name: model.name ?? model.modelID,
+			package: model.package ?? DEFAULT_CHAIN_PACKAGE,
+		});
+	}
+	let catalog: Awaited<ReturnType<typeof loadCatalog>> | undefined;
+	try {
+		catalog = await loadCatalog(ctx, db);
+	} catch {
+		catalog = undefined;
+	}
+	for (const family of catalog?.families ?? []) {
+		for (const route of family.routes) {
+			if (route.providerID !== providerID) continue;
+			if (route.available === false) continue;
+			add({
+				baseURL: route.baseURL,
+				context: route.context,
+				modelID: route.modelID,
+				name: route.name ?? route.modelID,
+				package: route.package ?? family.package ?? DEFAULT_CHAIN_PACKAGE,
+			});
+		}
+	}
+	return candidates;
+}
 
 export type ActionResult =
 	| { ok: true; message: string }
@@ -91,9 +174,23 @@ export async function rowByKey(
 	return catalog.families.find((family) => family.key === key);
 }
 
+/**
+ * The routes the user's edits own.
+ *
+ * A stored row owns exactly its stored targets. An automatic row owns its own
+ * exact group routes — never the automatic stand-in candidates its row lists
+ * for routing — so editing an automatic variant row cannot silently freeze
+ * another group's routes into the user's chain.
+ */
+export function ownedTargets(db: Database, family: ModelFamily): FamilyRoute[] {
+	if (family.stored) return resolveChain(db, family);
+	const exact = family.exactRoutes ?? family.routes ?? family.targets;
+	return sortRoutes(exact, db);
+}
+
 /** The target list a row routes in, as plain targets ready to store. */
 export function rowTargets(db: Database, family: ModelFamily): ChainTarget[] {
-	return resolveChain(db, family).map((route) => ({
+	return ownedTargets(db, family).map((route) => ({
 		baseURL: route.baseURL,
 		modelID: route.modelID,
 		providerID: route.providerID,
@@ -133,21 +230,8 @@ export async function adoptTarget(
 	family: ModelFamily,
 	providerID: string,
 ): Promise<ActionResult & { adopted?: boolean }> {
-	const current = rowTargets(db, family);
-	if (current.some((target) => target.providerID === providerID)) {
-		return {
-			message: `${providerID} is already a target of ${family.key}.`,
-			ok: true,
-		};
-	}
-	const list = await ctx.model.list();
-	const candidates = list.data.filter(
-		(model) =>
-			model.providerID === providerID &&
-			(!model.type || model.type === "chat") &&
-			model.enabled !== false &&
-			typeof model.settings?.baseURL === "string" &&
-			(model.package ?? DEFAULT_CHAIN_PACKAGE) === family.package,
+	const candidates = (await routableModelsFor(ctx, db, providerID)).filter(
+		(model) => sameWire(model.package, family.package),
 	);
 	if (candidates.length === 0) {
 		return {
@@ -159,7 +243,7 @@ export async function adoptTarget(
 		family.key,
 		candidates.map((model) => ({
 			modelID: model.modelID,
-			name: model.name ?? model.modelID,
+			name: model.name,
 		})),
 	);
 	// The row's own model on that provider, when it publishes one. There is no
@@ -178,10 +262,26 @@ export async function adoptTarget(
 			ok: false,
 		};
 	}
+	const current = rowTargets(db, family);
+	// Only the matched model being an owned exact target is a refusal: the same
+	// provider may own a different model of this row already (a distinct target
+	// is appended), and a provider that appears only as an automatic stand-in
+	// owns nothing yet.
+	if (
+		current.some(
+			(target) =>
+				target.providerID === providerID && target.modelID === record.modelID,
+		)
+	) {
+		return {
+			message: `${providerID} ${record.modelID} is already a target of ${family.key}.`,
+			ok: true,
+		};
+	}
 	store(db, family, [
 		...current,
 		{
-			baseURL: (record.settings?.baseURL ?? "").replace(/\/+$/, ""),
+			baseURL: record.baseURL.replace(/\/+$/, ""),
 			modelID: record.modelID,
 			providerID,
 		},
@@ -198,9 +298,10 @@ export async function adoptTarget(
  *
  * A target only has to be new: the point of a chain is that each hop can be a
  * different model, so the query is matched against everything the provider
- * routes rather than only this row's family. A provider appears once per row,
- * because that is the row's shape; a *different model* on that provider is a
- * separate row, which is what creating one is for.
+ * routes rather than only this row's family. A provider may appear more than
+ * once in a row when the models differ; an exact `(provider, model)` pair only
+ * once. A different model on the same provider is added here rather than
+ * requiring a new row.
  *
  * The wire format is still checked. Routing rewrites the body's `model` field
  * and nothing else, so a request shaped for one package must not reach a
@@ -214,26 +315,12 @@ export async function addTarget(
 	query: string,
 ): Promise<ActionResult> {
 	const current = rowTargets(db, family);
-	if (current.some((target) => target.providerID === providerID)) {
-		return {
-			message: `${providerID} is already in this chain. Remove it first.`,
-			ok: false,
-		};
-	}
-
-	const list = await ctx.model.list();
-	const candidates = list.data.filter(
-		(model) =>
-			model.providerID === providerID &&
-			(!model.type || model.type === "chat") &&
-			model.enabled !== false &&
-			typeof model.settings?.baseURL === "string",
-	);
+	const candidates = await routableModelsFor(ctx, db, providerID);
 	const match = matchModel(
 		query,
 		candidates.map((model) => ({
 			modelID: model.modelID,
-			name: model.name ?? model.modelID,
+			name: model.name,
 		})),
 	);
 	const ties = ambiguousModels(match);
@@ -258,7 +345,7 @@ export async function addTarget(
 			ok: false,
 		};
 	}
-	if ((record.package ?? "") !== family.package) {
+	if (!sameWire(record.package, family.package)) {
 		return {
 			message: `${providerID}'s ${record.modelID} speaks ${record.package}, but this row speaks ${family.package}.`,
 			ok: false,
@@ -268,7 +355,7 @@ export async function addTarget(
 	store(db, family, [
 		...current,
 		{
-			baseURL: (record.settings?.baseURL ?? "").replace(/\/+$/, ""),
+			baseURL: record.baseURL.replace(/\/+$/, ""),
 			modelID: record.modelID,
 			providerID,
 		},
@@ -287,14 +374,7 @@ export async function createChain(
 	providerID: string,
 	query: string,
 ): Promise<ActionResult & { key?: string }> {
-	const list = await ctx.model.list();
-	const candidates = list.data.filter(
-		(model) =>
-			model.providerID === providerID &&
-			(!model.type || model.type === "chat") &&
-			model.enabled !== false &&
-			typeof model.settings?.baseURL === "string",
-	);
+	const candidates = await routableModelsFor(ctx, db, providerID);
 	if (candidates.length === 0) {
 		return { message: `No routable models for ${providerID}.`, ok: false };
 	}
@@ -302,7 +382,7 @@ export async function createChain(
 		query,
 		candidates.map((model) => ({
 			modelID: model.modelID,
-			name: model.name ?? model.modelID,
+			name: model.name,
 		})),
 	);
 	const ties = ambiguousModels(match);
@@ -317,8 +397,11 @@ export async function createChain(
 		};
 	}
 
-	const existing = (await loadCatalog(ctx, db)).families.find((family) =>
-		family.targets.some(
+	const catalog = await loadCatalog(ctx, db);
+	// Ownership is the row's own exact targets: a model that appears only as an
+	// automatic stand-in of another row does not claim that row's key.
+	const existing = catalog.families.find((family) =>
+		ownedTargets(db, family).some(
 			(target) =>
 				target.providerID === providerID && target.modelID === record.modelID,
 		),
@@ -340,7 +423,7 @@ export async function createChain(
 		package: record.package ?? existing?.package ?? DEFAULT_CHAIN_PACKAGE,
 		targets: [
 			{
-				baseURL: (record.settings?.baseURL ?? "").replace(/\/+$/, ""),
+				baseURL: record.baseURL.replace(/\/+$/, ""),
 				modelID: record.modelID,
 				providerID,
 			},
@@ -358,16 +441,32 @@ function familyKeyFor(modelID: string) {
 		.replace(/^-+|-+$/g, "");
 }
 
+function ambiguousTarget(
+	providerID: string,
+	targets: readonly ChainTarget[],
+): ActionResult {
+	return {
+		message: `${providerID} has ${targets.length} targets in this chain: ${targets.map((target) => target.modelID).join(", ")}. Name the model.`,
+		ok: false,
+	};
+}
+
 export function removeTarget(
 	db: Database,
 	family: ModelFamily,
 	providerID: string,
+	modelID?: string,
 ): ActionResult {
 	const current = rowTargets(db, family);
-	const next = current.filter((target) => target.providerID !== providerID);
-	if (next.length === current.length) {
+	const resolved = resolveTargetIndex(current, providerID, modelID);
+	if (!resolved) {
 		return { message: `${providerID} is not in this chain.`, ok: false };
 	}
+	if ("ambiguous" in resolved) {
+		return ambiguousTarget(providerID, resolved.ambiguous);
+	}
+	const removed = current[resolved.index] as ChainTarget;
+	const next = current.filter((_, index) => index !== resolved.index);
 	if (next.length === 0) {
 		return {
 			message: "That is the last target; a row needs at least one.",
@@ -375,7 +474,10 @@ export function removeTarget(
 		};
 	}
 	store(db, family, next);
-	return { message: `Removed ${providerID} from ${family.key}.`, ok: true };
+	return {
+		message: `Removed ${providerID} ${removed.modelID} from ${family.key}.`,
+		ok: true,
+	};
 }
 
 export function shiftTarget(
@@ -383,23 +485,44 @@ export function shiftTarget(
 	family: ModelFamily,
 	providerID: string,
 	direction: "up" | "down",
+	modelID?: string,
 ): ActionResult {
 	// Moving an automatic row snapshots it first, so the order the user saw is
 	// the order they keep editing.
 	if (!family.stored) store(db, family, rowTargets(db, family));
-	const moved = moveTarget(
-		db,
-		family.key,
-		providerID,
-		direction === "up" ? -1 : 1,
-	);
+	const current = rowTargets(db, family);
+	const resolved = resolveTargetIndex(current, providerID, modelID);
+	if (resolved && "ambiguous" in resolved) {
+		return ambiguousTarget(providerID, resolved.ambiguous);
+	}
+	const target = resolved
+		? (current[resolved.index] as ChainTarget)
+		: undefined;
+	const moved = target
+		? moveTarget(
+				db,
+				family.key,
+				providerID,
+				direction === "up" ? -1 : 1,
+				target.modelID,
+			)
+		: false;
 	invalidateCatalog();
-	return moved
-		? { message: `Moved ${providerID} ${direction}.`, ok: true }
-		: {
-				message: `${providerID} cannot move further ${direction}.`,
-				ok: false,
-			};
+	if (target) {
+		return moved
+			? {
+					message: `Moved ${providerID} ${target.modelID} ${direction}.`,
+					ok: true,
+				}
+			: {
+					message: `${providerID} ${target.modelID} cannot move further ${direction}.`,
+					ok: false,
+				};
+	}
+	return {
+		message: `${providerID} cannot move further ${direction}.`,
+		ok: false,
+	};
 }
 
 /** Moves one target to a position, for a drag rather than a single step. */
@@ -408,15 +531,32 @@ export function shiftTargetTo(
 	family: ModelFamily,
 	providerID: string,
 	to: number,
+	modelID?: string,
 ): ActionResult {
 	// The same snapshot as a step, for the same reason: the order a drag lands in
 	// has to be the one the user was looking at.
 	if (!family.stored) store(db, family, rowTargets(db, family));
-	const moved = moveTargetTo(db, family.key, providerID, to);
+	const current = rowTargets(db, family);
+	const resolved = resolveTargetIndex(current, providerID, modelID);
+	if (resolved && "ambiguous" in resolved) {
+		return ambiguousTarget(providerID, resolved.ambiguous);
+	}
+	const target = resolved
+		? (current[resolved.index] as ChainTarget)
+		: undefined;
+	const moved = target
+		? moveTargetTo(db, family.key, providerID, to, target.modelID)
+		: false;
 	invalidateCatalog();
-	return moved
-		? { message: `Moved ${providerID}.`, ok: true }
-		: { message: `${providerID} is already there.`, ok: false };
+	if (target) {
+		return moved
+			? { message: `Moved ${providerID} ${target.modelID}.`, ok: true }
+			: {
+					message: `${providerID} ${target.modelID} is already there.`,
+					ok: false,
+				};
+	}
+	return { message: `${providerID} is already there.`, ok: false };
 }
 
 /** Hands a row back to provider priority. Returns false when it was automatic. */
@@ -447,30 +587,31 @@ function resolvedTarget(db: Database, target: FamilyRoute) {
 		id: target.modelID,
 		name: target.name ?? target.modelID,
 	};
-	if (target.free !== false) return same;
-	for (const account of enabledAccounts(db, target.providerID)) {
-		if (!account.freeOnly) return same;
-		const free = target.freeVariant;
-		if (!free) return same;
-		// The free spelling is what is sent, so it is also what the row calls
-		// this target. Joining the two with an arrow made the line read as
-		// "DeepSeek V4.1 Flash → deepseek-v4.1-flash-free", which names the same
-		// thing twice and leaves the reader to work out which one answers.
-		return {
-			context: free.context ?? same.context,
-			id: free.modelID,
-			name: free.name ?? free.modelID,
-		};
-	}
-	return same;
+	// Unknown `free` is not free: only an explicit free route serves a
+	// free-only credential directly, and otherwise a free sibling must exist.
+	if (target.free === true) return same;
+	const free = target.freeVariant;
+	if (!free) return same;
+	const accounts = enabledAccounts(db, target.providerID);
+	if (accounts.length === 0) return same;
+	if (!accounts.every((account) => account.freeOnly)) return same;
+	// The free spelling is what is sent, so it is also what the row calls
+	// this target. Joining the two with an arrow made the line read as
+	// "DeepSeek V4.1 Flash → deepseek-v4.1-flash-free", which names the same
+	// thing twice and leaves the reader to work out which one answers.
+	return {
+		context: free.context ?? same.context,
+		id: free.modelID,
+		name: free.name ?? free.modelID,
+	};
 }
 
 function targetState(
 	db: Database,
-	target: { providerID: string; modelID: string; available?: boolean },
-	familyKey: string,
-	/** The provider the user picked for this row's next request, if any. */
-	picked?: string,
+	target: FamilyRoute,
+	served: { modelID: string; providerID: string } | undefined,
+	/** The target the user's pick heads for this row, if any. */
+	pick?: { modelID: string; providerID: string },
 ): string {
 	// The model itself is gone from the connector, or a provider refused this
 	// exact pair (a price gate writes the same mark). Either way nothing can be
@@ -481,13 +622,28 @@ function targetState(
 
 	const accounts = enabledAccounts(db, target.providerID);
 	if (accounts.length === 0) return "unavailable";
+	// A healthy credential is not automatically able to serve this target: a
+	// paid target behind a free-only credential needs a free spelling to swap
+	// in. With none, the row said "available" (and even "pending" after a
+	// pick) while routing skipped the target every time.
+	const canServe = accounts.some(
+		(account) =>
+			!account.freeOnly ||
+			target.free === true ||
+			target.freeVariant !== undefined,
+	);
+	if (!canServe) return "unavailable";
 
-	// "In use" is the provider this row itself last served with. The most
-	// recently used credential is global, so a row could otherwise claim a
-	// provider that had served some other model while this row was elsewhere.
-	// A row with no note of its own has not served since the plugin started,
-	// which is better than pointing at whoever happened to answer last.
-	const inUse = servedFor(db, familyKey)?.providerID === target.providerID;
+	// "In use" is the target this row itself last served with. The most recently
+	// used credential is global, so a row could otherwise claim a provider that
+	// had served another model while this row was elsewhere. A repeated provider
+	// is distinguished by model: either the configured id or the resolved free
+	// spelling matches. A row with no note of its own has not served since the
+	// plugin started, which is better than pointing at whoever answered last.
+	const resolved = resolvedTarget(db, target);
+	const inUse =
+		served?.providerID === target.providerID &&
+		(served.modelID === target.modelID || served.modelID === resolved.id);
 
 	// The provider list says `limited` for as long as a park is recorded, because
 	// a park is cleared by the next attempt rather than by its own expiry. A row
@@ -503,7 +659,11 @@ function targetState(
 	// `in use` about the target that answered *last* made the button look inert
 	// even when the pick was recorded. `pending` is the newer statement, so it
 	// outranks `in use` exactly as it does in the credential list.
-	if (picked === target.providerID)
+	if (
+		pick &&
+		pick.providerID === target.providerID &&
+		pick.modelID === target.modelID
+	)
 		return state === "available" ? "pending" : `pending, ${state}`;
 	// A parked target that also served is both facts, spelled the way the
 	// credential rows spell them, rather than one word hiding the other.
@@ -546,11 +706,19 @@ export async function listChainRows(
 	db: Database,
 ): Promise<ChainRow[]> {
 	const catalog = await loadCatalog(ctx, db);
-	// Read once per listing: every target of the picked provider shows the pick,
-	// so the panel cannot disagree with itself row by row.
-	const picked = usePinFor(db)?.providerID;
+	// Read once per listing: the pick heads the first target of that provider, so
+	// the panel cannot disagree with itself row by row.
+	const pickedProvider = usePinFor(db)?.providerID;
 	return catalog.families.map((family) => {
+		const served = servedFor(db, family.key);
 		const targets = resolveChain(db, family);
+		const pendingTarget = pickedProvider
+			? targets.find((target) => target.providerID === pickedProvider)
+			: undefined;
+		const pick =
+			pickedProvider && pendingTarget
+				? { modelID: pendingTarget.modelID, providerID: pickedProvider }
+				: undefined;
 		const windows = targets
 			.map((target) => target.context)
 			.filter(
@@ -581,7 +749,7 @@ export async function listChainRows(
 					name: resolved.name,
 					providerID: target.providerID,
 					resolved: resolved.id,
-					state: targetState(db, target, family.key, picked),
+					state: targetState(db, target, served, pick),
 				};
 			}),
 		};

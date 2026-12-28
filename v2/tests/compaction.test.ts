@@ -3,13 +3,16 @@ import { describe, expect, test } from "bun:test";
 
 import { setContextMode, setLimit, setModelLimit } from "../core/context";
 import { migrate } from "../core/schema";
+import * as compactionStore from "../server/compaction";
 import {
 	type CompactionEvent,
 	contextTokens,
 	createCompactionController,
 	type SessionTarget,
+	targetsForFamily,
 	withPublishedWindows,
 } from "../server/compaction";
+import type { FamilyRoute, ModelFamily } from "../server/connectors";
 import { sessionTokens, sessionWindowKey } from "../server/route-memory";
 
 function freshDb() {
@@ -310,6 +313,250 @@ describe("one compaction per breach", () => {
 	});
 });
 
+const CATALOG_PACKAGE = "@opencode/ai/providers/openai-compatible";
+
+function catalogRoute(
+	providerID: string,
+	context: number | undefined,
+	extra: Partial<FamilyRoute> = {},
+): FamilyRoute {
+	return {
+		available: true,
+		baseURL: `https://${providerID}.invalid/v1`,
+		context,
+		contextSource: context === undefined ? "unknown" : "published",
+		modelID: "alpha-1",
+		package: CATALOG_PACKAGE,
+		providerID,
+		...extra,
+	};
+}
+
+function catalogFamily(
+	routes: readonly FamilyRoute[],
+	targets: readonly FamilyRoute[] = [],
+): ModelFamily {
+	return {
+		key: "alpha-1",
+		name: "Alpha One",
+		package: CATALOG_PACKAGE,
+		routes,
+		targets,
+	};
+}
+
+function windowsFromCatalog(db: Database, families: readonly ModelFamily[]) {
+	const fn = (
+		compactionStore as typeof compactionStore & {
+			windowsFromCatalog?: (
+				db: Database,
+				families: readonly ModelFamily[],
+			) => {
+				freeWindows: Map<string, number | undefined>;
+				windows: Map<string, number | undefined>;
+			};
+		}
+	).windowsFromCatalog;
+	expect(fn).toBeDefined();
+	return fn
+		? fn(db, families)
+		: {
+				freeWindows: new Map<string, number | undefined>(),
+				windows: new Map<string, number | undefined>(),
+			};
+}
+
+describe("targets from the live family", () => {
+	test("uses live routes, free spellings and one target per provider/free pair", () => {
+		const family = catalogFamily(
+			[
+				catalogRoute("p1", 327_680, {
+					freeVariant: {
+						baseURL: "https://p1.invalid/v1",
+						context: 180_000,
+						modelID: "alpha-1-free",
+					},
+				}),
+				catalogRoute("p2", 200_000, { free: true }),
+				catalogRoute("p3", 999_999, { available: false }),
+				// A duplicate paid route for p1 must not add a second target.
+				catalogRoute("p1", 327_680),
+			],
+			// A stored chain is deliberately not consulted.
+			[catalogRoute("stored", 1_048_576)],
+		);
+
+		const targets = targetsForFamily(family);
+
+		expect(
+			targets.map((target) => [
+				target.providerID,
+				target.free === true,
+				target.context,
+			]),
+		).toEqual([
+			["p1", false, 327_680],
+			["p1", true, 180_000],
+			["p2", true, 200_000],
+		]);
+		expect(targets.every((target) => target.familyKey === "alpha-1")).toBe(
+			true,
+		);
+	});
+
+	test("a family with no live routes returns nothing even with stored targets", () => {
+		const family = catalogFamily([], [catalogRoute("stored", 1_048_576)]);
+		expect(targetsForFamily(family)).toEqual([]);
+	});
+
+	test("unavailable live routes are not fallback targets", () => {
+		const family = catalogFamily(
+			[catalogRoute("p1", 327_680, { available: false })],
+			[catalogRoute("stored", 1_048_576, { available: true })],
+		);
+		expect(targetsForFamily(family)).toEqual([]);
+	});
+
+	test("targetsForFamily keeps two models from the same provider", () => {
+		const family = catalogFamily(
+			[
+				catalogRoute("p1", 327_680, {
+					freeVariant: {
+						baseURL: "https://p1.invalid/v1",
+						context: 180_000,
+						modelID: "alpha-1-free",
+					},
+				}),
+				catalogRoute("p1", 200_000, { modelID: "alpha-2" }),
+				catalogRoute("p1", 327_680),
+				catalogRoute("p2", 100_000, {
+					available: false,
+					modelID: "alpha-4",
+				}),
+			],
+			[catalogRoute("stored", 1_048_576)],
+		);
+
+		const targets = targetsForFamily(family);
+
+		expect(
+			targets.map((target) => [
+				target.providerID,
+				target.modelID,
+				target.free === true,
+				target.context,
+				target.package,
+			]),
+		).toEqual([
+			["p1", "alpha-1", false, 327_680, CATALOG_PACKAGE],
+			["p1", "alpha-1-free", true, 180_000, CATALOG_PACKAGE],
+			["p1", "alpha-2", false, 200_000, CATALOG_PACKAGE],
+		]);
+	});
+
+	test("windowsFromCatalog keys free variants by free model id and skips unavailable targets", () => {
+		const db = freshDb();
+		const family: ModelFamily = {
+			key: "alpha-1",
+			name: "Alpha One",
+			package: CATALOG_PACKAGE,
+			routes: [],
+			stored: true,
+			targets: [
+				catalogRoute("p1", 1_000_000, {
+					freeVariant: {
+						baseURL: "https://p1.invalid/v1",
+						context: 180_000,
+						modelID: "alpha-1-free",
+					},
+					modelID: "alpha-1",
+				}),
+				catalogRoute("p1", 180_000, {
+					free: true,
+					modelID: "alpha-1-free",
+				}),
+				catalogRoute("p2", undefined, {
+					available: false,
+					modelID: "gone",
+				}),
+			],
+		};
+
+		const { freeWindows, windows } = windowsFromCatalog(db, [family]);
+
+		expect(windows.get(sessionWindowKey("p1", "alpha-1", "alpha-1"))).toBe(
+			1_000_000,
+		);
+		expect(
+			freeWindows.get(sessionWindowKey("p1", "alpha-1", "alpha-1-free")),
+		).toBe(180_000);
+		expect(freeWindows.has(sessionWindowKey("p1", "alpha-1", "alpha-1"))).toBe(
+			false,
+		);
+		expect(windows.has(sessionWindowKey("p2", "alpha-1", "gone"))).toBe(false);
+		expect(freeWindows.has(sessionWindowKey("p2", "alpha-1", "gone"))).toBe(
+			false,
+		);
+
+		const paid = withPublishedWindows(
+			[
+				{
+					context: 500_000,
+					familyKey: "alpha-1",
+					modelID: "alpha-1",
+					providerID: "p1",
+				},
+			],
+			windows,
+			freeWindows,
+		);
+		expect(paid[0]?.context).toBe(1_000_000);
+
+		const free = withPublishedWindows(
+			[
+				{
+					context: 500_000,
+					familyKey: "alpha-1",
+					free: true,
+					modelID: "alpha-1-free",
+					providerID: "p1",
+				},
+			],
+			windows,
+			freeWindows,
+		);
+		expect(free[0]?.context).toBe(180_000);
+
+		const unavailable = withPublishedWindows(
+			[
+				{
+					context: 200_000,
+					familyKey: "alpha-1",
+					modelID: "gone",
+					providerID: "p2",
+				},
+			],
+			windows,
+			freeWindows,
+		);
+		expect(unavailable[0]?.context).toBe(200_000);
+
+		const unknown = withPublishedWindows(
+			[
+				{
+					context: 200_000,
+					familyKey: "alpha-1",
+					modelID: "mystery",
+					providerID: "p1",
+				},
+			],
+			new Map([[sessionWindowKey("p1", "alpha-1", "mystery"), undefined]]),
+			freeWindows,
+		);
+		expect(unknown[0]?.context).toBe(0);
+	});
+});
+
 describe("the window a conversation is measured against", () => {
 	test("the provider's current silence replaces a recorded placeholder", () => {
 		// The recorded 200k was the host's fallback, and SayGM publishes no
@@ -338,5 +585,89 @@ describe("the window a conversation is measured against", () => {
 			new Map(),
 		);
 		expect(target.context).toBe(200_000);
+	});
+
+	test("a row served by the free spelling is measured by the free window", () => {
+		// The paid route publishes 1M while the free sibling holds 200k. A
+		// free-only credential is sent to the sibling, so refreshing the recorded
+		// window from the paid target would put the rolling cut at 250k on a
+		// 200k model and trigger the host's compaction on the refused request.
+		const key = sessionWindowKey("p1", TARGET.familyKey);
+		const paid = withPublishedWindows(
+			[{ ...TARGET, context: 200_000 }],
+			new Map([[key, 1_000_000]]),
+			new Map([[key, 200_000]]),
+		);
+		expect(paid[0]?.context).toBe(1_000_000);
+
+		const free = withPublishedWindows(
+			[{ ...TARGET, context: 200_000, free: true }],
+			new Map([[key, 1_000_000]]),
+			new Map([[key, 200_000]]),
+		);
+		expect(free[0]?.context).toBe(200_000);
+
+		// Without a free spelling in the catalogue the ordinary published window
+		// still stands, as it did before.
+		const fallback = withPublishedWindows(
+			[{ ...TARGET, context: 200_000, free: true }],
+			new Map([[key, 1_000_000]]),
+			new Map(),
+		);
+		expect(fallback[0]?.context).toBe(1_000_000);
+	});
+
+	test("withPublishedWindows keys windows per provider, family and model", () => {
+		const m1: SessionTarget = {
+			context: 200_000,
+			familyKey: "alpha-1",
+			modelID: "m1",
+			providerID: "p1",
+		};
+		const m2: SessionTarget = {
+			context: 1_000_000,
+			familyKey: "alpha-1",
+			modelID: "m2",
+			providerID: "p1",
+		};
+		const windows = new Map<string, number | undefined>([
+			[sessionWindowKey("p1", "alpha-1", "m1"), 300_000],
+			[sessionWindowKey("p1", "alpha-1", "m2"), 500_000],
+		]);
+
+		const both = withPublishedWindows([m1, m2], windows);
+		expect(both.map((target) => target.context)).toEqual([300_000, 500_000]);
+
+		const missing = withPublishedWindows(
+			[m1, m2],
+			new Map([[sessionWindowKey("p1", "alpha-1", "m1"), 300_000]]),
+		);
+		expect(missing.map((target) => target.context)).toEqual([
+			300_000, 1_000_000,
+		]);
+
+		const zeroed = withPublishedWindows(
+			[m1],
+			new Map([[sessionWindowKey("p1", "alpha-1", "m1"), undefined]]),
+		);
+		expect(zeroed[0]?.context).toBe(0);
+
+		const freeWindows = new Map<string, number | undefined>([
+			[sessionWindowKey("p1", "alpha-1", "m2-free"), 250_000],
+		]);
+		const freeTarget: SessionTarget = {
+			...m2,
+			context: 100_000,
+			free: true,
+			modelID: "m2-free",
+		};
+		const free = withPublishedWindows([freeTarget, m2], windows, freeWindows);
+		expect(free.map((target) => target.context)).toEqual([250_000, 500_000]);
+
+		const legacy = withPublishedWindows(
+			[{ context: 200_000, familyKey: "alpha-1", providerID: "p1" }],
+			new Map([[sessionWindowKey("p1", "alpha-1"), 400_000]]),
+		);
+		expect(legacy[0]?.context).toBe(400_000);
 	});
 });

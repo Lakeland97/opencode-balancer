@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import { readContextMode } from "../core/context";
-import { loadCatalog } from "./connectors";
+import { loadCatalog, type ModelFamily, resolveChain } from "./connectors";
 import { balancerTargetsFor, type SessionTarget } from "./hooks";
 import { recordLog } from "./log";
 import { createRollingHook, weighTargets } from "./rolling";
@@ -56,13 +56,109 @@ export type CompactionEvent = {
 export function withPublishedWindows(
 	targets: readonly SessionTarget[],
 	windows: ReadonlyMap<string, number | undefined>,
+	freeWindows?: ReadonlyMap<string, number | undefined>,
 ): SessionTarget[] {
+	const lookup = (
+		map: ReadonlyMap<string, number | undefined>,
+		key: string,
+		legacyKey: string,
+	) => {
+		if (map.has(key)) return key;
+		// Legacy callers and old tests key windows by provider+family alone.
+		if (key !== legacyKey && map.has(legacyKey)) return legacyKey;
+		return undefined;
+	};
 	return targets.map((target) => {
-		const key = sessionWindowKey(target.providerID, target.familyKey);
-		return windows.has(key)
-			? { ...target, context: windows.get(key) ?? 0 }
+		const key = sessionWindowKey(
+			target.providerID,
+			target.familyKey,
+			target.modelID,
+		);
+		const legacyKey = sessionWindowKey(target.providerID, target.familyKey);
+		// A row served by the free spelling must be measured against that
+		// spelling's window. A paid target often publishes 1M while its free
+		// sibling holds 200k; using the paid number after a free-only credential
+		// swapped in put the rolling cut at 250k on a 200k model, and the
+		// refused request made the host compact even though rolling is on.
+		let source: ReadonlyMap<string, number | undefined> | undefined;
+		let sourceKey: string | undefined;
+		if (target.free === true && freeWindows) {
+			sourceKey = lookup(freeWindows, key, legacyKey);
+			if (sourceKey !== undefined) source = freeWindows;
+		}
+		if (!source) {
+			sourceKey = lookup(windows, key, legacyKey);
+			if (sourceKey !== undefined) source = windows;
+		}
+		return source && sourceKey !== undefined
+			? { ...target, context: source.get(sourceKey) ?? 0 }
 			: target;
 	});
+}
+
+/** One target's identity for deduplication: provider, family, model and free spelling. */
+function targetKey(target: SessionTarget): string {
+	return `${target.providerID}\u0000${target.familyKey}\u0000${target.modelID ?? ""}\u0000${target.free === true ? "free" : "paid"}`;
+}
+
+/**
+ * The live targets a family's routes currently offer, for the context-hook
+ * fallback when stored/in-memory session rows are stale or empty.
+ *
+ * Only `family.routes` is read: `family.targets` may be a stored chain carrying
+ * a declared window (for example the host's 1M placeholder), which must not
+ * decide a fallback cut. Routes that are no longer available are skipped, a free
+ * spelling contributes its own smaller window, and duplicates are collapsed by
+ * provider/family/free. An empty result is the honest answer: no live route means
+ * no invented target.
+ */
+export function targetsForFamily(family: ModelFamily): SessionTarget[] {
+	const seen = new Set<string>();
+	const targets: SessionTarget[] = [];
+	const add = (target: SessionTarget) => {
+		const key = targetKey(target);
+		if (seen.has(key)) return;
+		seen.add(key);
+		targets.push(target);
+	};
+	for (const route of family.routes) {
+		if (route.available === false) continue;
+		add({
+			context: route.context,
+			familyKey: family.key,
+			...(route.free === true ? { free: true } : {}),
+			modelID: route.modelID,
+			package: route.package,
+			providerID: route.providerID,
+		});
+		if (route.free !== true && route.freeVariant) {
+			add({
+				context: route.freeVariant.context,
+				familyKey: family.key,
+				free: true,
+				modelID: route.freeVariant.modelID,
+				package: route.package,
+				providerID: route.providerID,
+			});
+		}
+	}
+	return targets;
+}
+
+/** Stored targets first, then only fallback targets not already covered. */
+function mergeTargets(
+	stored: readonly SessionTarget[],
+	fallback: readonly SessionTarget[],
+): SessionTarget[] {
+	const seen = new Set(stored.map(targetKey));
+	const merged = [...stored];
+	for (const target of fallback) {
+		const key = targetKey(target);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(target);
+	}
+	return merged;
 }
 
 /**
@@ -164,6 +260,49 @@ export function createCompactionController(input: {
 }
 
 /**
+ * The window each provider/model publishes right now, by session row key.
+ *
+ * Iterates the row's effective chain (`resolveChain`, stored or automatic),
+ * skips targets the provider no longer offers so a missing key keeps the
+ * recorded window instead of zeroing it, and keys a paid target's free variant
+ * by the free spelling's own model id.
+ */
+export function windowsFromCatalog(
+	db: Database,
+	families: readonly ModelFamily[],
+): {
+	freeWindows: Map<string, number | undefined>;
+	windows: Map<string, number | undefined>;
+} {
+	const windows = new Map<string, number | undefined>();
+	const freeWindows = new Map<string, number | undefined>();
+	for (const family of families) {
+		for (const target of resolveChain(db, family)) {
+			if (target.available === false) continue;
+			const key = sessionWindowKey(
+				target.providerID,
+				family.key,
+				target.modelID,
+			);
+			windows.set(key, target.context);
+			if (target.free === true) {
+				freeWindows.set(key, target.context);
+			} else if (target.freeVariant) {
+				freeWindows.set(
+					sessionWindowKey(
+						target.providerID,
+						family.key,
+						target.freeVariant.modelID,
+					),
+					target.freeVariant.context,
+				);
+			}
+		}
+	}
+	return { freeWindows, windows };
+}
+
+/**
  * Watch the host's own events and compact a routed session when its row
  * reaches the threshold its shares put it at.
  */
@@ -174,31 +313,30 @@ export async function registerCompaction({
 	ctx: Context;
 	db: Database;
 }) {
-	/** The window each provider/model publishes right now, by session row key. */
-	const windowsFor = async () => {
-		const catalog = await loadCatalog(ctx, db);
-		const windows = new Map<string, number | undefined>();
-		for (const family of catalog.families) {
-			for (const target of family.routes) {
-				windows.set(
-					sessionWindowKey(target.providerID, family.key),
-					target.context,
-				);
-			}
-		}
-		return windows;
-	};
-
-	const resolve = async (sessionID: string) => {
-		const targets = balancerTargetsFor(db, sessionID);
-		if (targets.length === 0) return targets;
-		let windows: Map<string, number | undefined>;
+	const resolve = async (sessionID: string, requestedFamilyKey?: string) => {
+		const stored = balancerTargetsFor(db, sessionID);
+		let catalog: Awaited<ReturnType<typeof loadCatalog>>;
 		try {
-			windows = await windowsFor();
+			catalog = await loadCatalog(ctx, db);
 		} catch {
-			return targets;
+			return stored;
 		}
-		return withPublishedWindows(targets, windows);
+		const windows = windowsFromCatalog(db, catalog.families);
+		const family = requestedFamilyKey
+			? catalog.families.find((entry) => entry.key === requestedFamilyKey)
+			: undefined;
+		// Family-level gate, not provider-level: a live stored target for the
+		// current family suppresses every catalog sibling. Adding a narrower
+		// sibling here would let a provider routing has not recorded yet shrink
+		// the cut for this request.
+		const currentFamilyStored =
+			requestedFamilyKey !== undefined &&
+			stored.some((target) => target.familyKey === requestedFamilyKey);
+		const fallback =
+			!currentFamilyStored && family ? targetsForFamily(family) : [];
+		const targets = mergeTargets(stored, fallback);
+		if (targets.length === 0) return [];
+		return withPublishedWindows(targets, windows.windows, windows.freeWindows);
 	};
 
 	const controller = createCompactionController({

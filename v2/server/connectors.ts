@@ -1,9 +1,17 @@
 import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import { listAccounts } from "../core/accounts";
-import { listStoredChains } from "../core/chains";
 import {
+	listStoredChains,
+	sameWire,
+	wireFamilyOf,
+	wireGroupTag,
+	wireLabelTag,
+} from "../core/chains";
+import {
+	clearUnknownWindowFallback,
 	DECLARED_CONTEXT,
+	readUnknownWindowFallback,
 	readUnknownWindowMode,
 	readUnknownWindowTokens,
 } from "../core/context";
@@ -82,6 +90,8 @@ export type FamilyRoute = {
 		name?: string;
 		output?: number;
 	};
+	/** Candidate class within an automatic row, for tests and UI ordering. */
+	candidateClass?: number;
 };
 
 export type ModelFamily = {
@@ -91,6 +101,8 @@ export type ModelFamily = {
 	name: string;
 	package: string;
 	routes: readonly FamilyRoute[];
+	/** The row's own exact group routes, without automatic stand-ins. */
+	exactRoutes?: readonly FamilyRoute[];
 	/** True when the user has taken over this row's order. */
 	stored?: boolean;
 	/** The effective order: the stored chain, or the automatic routes. */
@@ -128,16 +140,24 @@ function stripTrailingSlash(value: string) {
  * a host (or a test double) that predates `provider.list` still has model
  * records that carry the same URL; the caller fills the gaps from those.
  */
+type ProviderMeta = {
+	baseURL?: string;
+	package?: string;
+	name?: string;
+};
+
 async function providerMetaOf(ctx: Context) {
-	const meta = new Map<string, { baseURL?: string; package?: string }>();
+	const meta = new Map<string, ProviderMeta>();
 	try {
 		if (typeof ctx.provider.list !== "function") return meta;
 		const list = await ctx.provider.list();
 		for (const provider of list?.data ?? []) {
 			const baseURL = provider.settings?.baseURL;
+			const name = (provider as { name?: unknown }).name;
 			meta.set(provider.id, {
 				baseURL:
 					typeof baseURL === "string" ? stripTrailingSlash(baseURL) : undefined,
+				name: typeof name === "string" ? name : undefined,
 				package: provider.package,
 			});
 		}
@@ -147,14 +167,23 @@ async function providerMetaOf(ctx: Context) {
 	return meta;
 }
 
-/** Short name for a wire format, e.g. `anthropic` from its package. */
-function packageTag(pkg: string) {
-	return (pkg.split("/").pop() ?? pkg).replace(/-compatible$/, "");
-}
-
-/** The family a model belongs to once a free marker is set aside. */
-function freeBase(modelID: string) {
-	return modelFamily(normalizeModel(modelID.replace(/([-_:])free$/i, "")));
+/**
+ * The free spelling a paid target may be pointed at, when the provider offered
+ * both spellings in the host's model list. Built in one place because the same
+ * host sibling has to travel with a route whether the route itself came from
+ * `opencode.json` or from the provider's own `/models` feed.
+ */
+function freeVariantOf(
+	record: CatalogRecord | undefined,
+): FamilyRoute["freeVariant"] | undefined {
+	if (!record) return undefined;
+	return {
+		baseURL: record.baseURL,
+		context: record.context,
+		modelID: record.modelID,
+		name: record.name,
+		output: record.output,
+	};
 }
 
 /**
@@ -182,7 +211,8 @@ function preferredSpelling(
 
 /** Distinguishes rows that exist in more than one wire format. */
 function labelSuffix(pkg: string) {
-	return pkg === DEFAULT_PACKAGE ? "" : ` (${packageTag(pkg)})`;
+	const tag = wireLabelTag(pkg);
+	return tag ? ` (${tag})` : "";
 }
 
 /** Where a route's window came from; absent means the same as `unknown`. */
@@ -197,7 +227,7 @@ export type ContextSource =
 const ANTHROPIC_PACKAGE = "@opencode/ai/providers/anthropic-compatible";
 
 /** The free spelling is a different deal, never a window source. */
-function isFreeID(id: string) {
+export function isFreeID(id: string) {
 	return /(^|[/:_-])free$/i.test(id);
 }
 
@@ -218,17 +248,80 @@ function wirePackage(providerPackage: string, endpoints?: readonly string[]) {
 	return messages && !chat ? ANTHROPIC_PACKAGE : providerPackage;
 }
 
+type BorrowStrategy = "consensus" | "largest" | "smallest";
+
+/**
+ * Pick one published window for a borrowing route.
+ *
+ * `consensus` takes the value the most distinct providers publish, with the
+ * smaller value winning a tie; `largest` and `smallest` take that extreme. The
+ * reported source is the lexicographically smallest provider at the chosen
+ * value, so the answer does not depend on the order the host listed providers.
+ */
+function pickBorrowed(
+	matches: readonly FamilyRoute[],
+	strategy: BorrowStrategy,
+): { context: number; providerID: string } | undefined {
+	const value = (route: FamilyRoute) => route.context ?? 0;
+	let chosen = 0;
+	if (strategy === "largest") {
+		chosen = Math.max(...matches.map(value));
+	} else if (strategy === "smallest") {
+		chosen = Math.min(...matches.map(value));
+	} else {
+		// One vote per provider, not per route: a provider publishing the same
+		// window twice has not made it more true.
+		const votes = new Map<number, Set<string>>();
+		for (const route of matches) {
+			const providers = votes.get(value(route)) ?? new Set<string>();
+			providers.add(route.providerID);
+			votes.set(value(route), providers);
+		}
+		let best = -1;
+		for (const [context, providers] of votes) {
+			if (
+				providers.size > best ||
+				(providers.size === best && context < chosen)
+			) {
+				best = providers.size;
+				chosen = context;
+			}
+		}
+	}
+	let source: string | undefined;
+	for (const route of matches) {
+		if (value(route) !== chosen) continue;
+		if (source === undefined || route.providerID < source) {
+			source = route.providerID;
+		}
+	}
+	return source === undefined
+		? undefined
+		: { context: chosen, providerID: source };
+}
+
 /**
  * Lend an unpublished window the value an identically named model publishes on
  * another connector.
  *
- * Only an exact id counts: `deepseek-v4.1-flash` may borrow from the same id on
- * opencode, while `deepseek-v4.1-flash-free` and `-tee` are different deals and
- * keep their own (unknown) answer. The smallest published value wins, so the
- * borrowed window never invites a request longer than some connector already
- * says it can hold.
+ * Only an exact normalized id counts: `deepseek-v4.1-flash` may borrow from the
+ * same id on opencode, while `deepseek-v4.1-flash-free` and `-tee` are different
+ * deals and keep their own (unknown) answer. A provider publishing its own paid
+ * window for a pair retires any fallback the balancer learned while it had none;
+ * that retirement runs over every family first, so a publication appearing in a
+ * later family cannot be missed by an earlier one.
  */
 function applyAssumedWindows(db: Database, families: readonly ModelFamily[]) {
+	for (const family of families) {
+		const routes = [...new Set([...family.routes, ...family.targets])];
+		for (const route of routes) {
+			if (route.contextSource !== "published") continue;
+			if (typeof route.context !== "number" || route.context <= 0) continue;
+			if (isFreeID(route.modelID)) continue;
+			clearUnknownWindowFallback(db, route.providerID, route.modelID);
+		}
+	}
+
 	const mode = readUnknownWindowMode(db);
 	const manualTokens =
 		mode === "manual" ? readUnknownWindowTokens(db) : undefined;
@@ -262,9 +355,16 @@ function applyAssumedWindows(db: Database, families: readonly ModelFamily[]) {
 					normalizeModel(entry.modelID) === wanted,
 			);
 			if (matches.length === 0) continue;
-			const borrowed = matches.reduce((left, right) =>
-				(left.context ?? 0) <= (right.context ?? 0) ? left : right,
-			);
+			// A pair that already overflowed on a borrowed window stops trusting
+			// consensus and borrows the smallest value anyone publishes.
+			const strategy: BorrowStrategy =
+				mode === "auto"
+					? readUnknownWindowFallback(db, route.providerID, route.modelID)
+						? "smallest"
+						: "consensus"
+					: mode;
+			const borrowed = pickBorrowed(matches, strategy);
+			if (!borrowed) continue;
 			route.context = borrowed.context;
 			route.contextSource = "assumed";
 			route.assumedFrom = borrowed.providerID;
@@ -301,6 +401,44 @@ function rowPriceTags(routes: readonly FamilyRoute[]) {
 		.join(",");
 }
 
+type NodeInfo = {
+	familyRoot: string[];
+	groupStem: string;
+	version?: string;
+	variantTokens: string[];
+	isBase: boolean;
+};
+
+type CatalogRecord = {
+	kind: "declared" | "remote";
+	providerID: string;
+	modelID: string;
+	name: string;
+	package: string;
+	baseURL: string;
+	context?: number;
+	contextSource: ContextSource;
+	output?: number;
+	free: boolean;
+	variants: readonly Variant[];
+	declared?: ModelRecord;
+	providerName?: string;
+	publishedName?: string;
+	idTokens: string[];
+	nameTokens: string[];
+	cleanName: string;
+	exposed: string[];
+	info: NodeInfo;
+};
+
+type Node = {
+	tokens: string[];
+	parent?: Node;
+	children: Node[];
+	isBase: boolean;
+	info: NodeInfo;
+};
+
 type Group = {
 	family: string;
 	label: string;
@@ -309,25 +447,458 @@ type Group = {
 	package: string;
 	routes: FamilyRoute[];
 	source?: ModelRecord;
+	groupStem: string;
+	stemTokens: string[];
+	familyRoot: string[];
+	version?: string;
+	variantTokens: string[];
+	isBase: boolean;
+	records: CatalogRecord[];
 };
 
-/**
- * One row per model, matched on every vector available rather than on the id
- * alone.
- *
- * Providers name the same model in ways no single spelling survives: a version
- * with a hyphen or a dot, a namespace, a build tag, or a title that drops the
- * build number the id keeps (`meta/muse-wonder-1.0` against `muse-wonder`, both
- * called `Muse Wonder`). Matching the id alone left two picker rows with one
- * name, and a model that could not fail over between the halves of itself.
- *
- * So a group also merges with an earlier one when the titles agree and nothing
- * says they are different things: the same wire format, and the same answer to
- * "does this bill?" — a price marker is a claim about money, and merging across
- * it would let a free row spend.
- *
- * The earlier key wins, which keeps the spelling the picker already showed.
- */
+function foldVersion(value: string) {
+	let current = value;
+	for (let pass = 0; pass < 2; pass += 1) {
+		const next = current.replace(/(\d)-(\d+)(?=-|\.|$)/g, "$1.$2");
+		if (next === current) break;
+		current = next;
+	}
+	return current;
+}
+
+function tokenize(value: string): string[] {
+	return foldVersion(normalizeModel(value)).split("-").filter(Boolean);
+}
+
+function stripTrailingFreeTokens(tokens: readonly string[]): string[] {
+	const copy = tokens.slice();
+	while (copy.length > 0 && copy[copy.length - 1] === "free") copy.pop();
+	return copy;
+}
+
+function isVersionToken(token: string | undefined): boolean {
+	return token !== undefined && /^\d{4,8}$/.test(token);
+}
+
+function isSubsequence(
+	needle: readonly string[],
+	haystack: readonly string[],
+): boolean {
+	let index = 0;
+	for (const token of haystack) {
+		if (needle[index] === token) index += 1;
+		if (index === needle.length) return true;
+	}
+	return needle.length === 0;
+}
+
+function sameTokens(
+	left: readonly string[],
+	right: readonly string[],
+): boolean {
+	return (
+		left.length === right.length &&
+		left.every((token, index) => token === right[index])
+	);
+}
+
+function cleanDisplay(
+	rawName: string,
+	providerID: string,
+	providerName: string | undefined,
+	idTokens: readonly string[],
+): { cleanName: string; tokens: string[] } {
+	let text = rawName
+		.replace(/\([^)]*\)/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	while (/(?:^|[\s._:-])free$/i.test(text)) {
+		const next = text.replace(/(?:^|[\s._:-])free$/i, "").trim();
+		if (!next) break;
+		text = next;
+	}
+	if (!text) text = rawName;
+	const decoration = new Set<string>([
+		...tokenize(providerID),
+		...(providerName ? tokenize(providerName) : []),
+	]);
+	const words = text.split(/\s+/).filter(Boolean);
+	const perWord = words.map((word) => tokenize(word));
+	let lead = 0;
+	while (
+		lead < perWord.length &&
+		perWord[lead]!.length > 0 &&
+		perWord[lead]!.every((token) => decoration.has(token))
+	) {
+		lead += 1;
+	}
+	let tail = perWord.length;
+	while (
+		tail > lead &&
+		perWord[tail - 1]!.length > 0 &&
+		perWord[tail - 1]!.every((token) => decoration.has(token))
+	) {
+		tail -= 1;
+	}
+	const remaining = words.slice(lead, tail);
+	const remainingTokens = remaining.flatMap((word) => tokenize(word));
+	if (remaining.length > 0 && isSubsequence(idTokens, remainingTokens)) {
+		text = remaining.join(" ");
+	}
+	const tokens = stripTrailingFreeTokens(
+		remaining.length > 0 && isSubsequence(idTokens, remainingTokens)
+			? remainingTokens
+			: words.flatMap((word) => tokenize(word)),
+	);
+	return { cleanName: text, tokens };
+}
+
+function buildNodeInfos(records: CatalogRecord[]) {
+	const nodes = new Map<string, Node>();
+	for (const record of records) {
+		if (record.exposed.length === 0) continue;
+		const key = record.exposed.join("-");
+		if (!nodes.has(key)) {
+			nodes.set(key, {
+				children: [],
+				info: {
+					familyRoot: [],
+					groupStem: "",
+					isBase: false,
+					variantTokens: [],
+				},
+				isBase: false,
+				tokens: record.exposed.slice(),
+			});
+		}
+	}
+	for (const node of nodes.values()) {
+		for (let length = node.tokens.length - 1; length >= 1; length -= 1) {
+			const parent = nodes.get(node.tokens.slice(0, length).join("-"));
+			if (parent) {
+				node.parent = parent;
+				parent.children.push(node);
+				break;
+			}
+		}
+	}
+	const ordered = [...nodes.values()].sort(
+		(left, right) => left.tokens.length - right.tokens.length,
+	);
+	for (const node of ordered) {
+		const versionedChild = node.children.some((child) =>
+			child.tokens.slice(node.tokens.length).some(isVersionToken),
+		);
+		node.isBase = node.parent === undefined || versionedChild;
+		if (node.isBase) {
+			node.info = {
+				familyRoot: node.tokens.slice(),
+				groupStem: node.tokens.join("-"),
+				isBase: true,
+				variantTokens: [],
+			};
+			continue;
+		}
+		const parent = node.parent;
+		if (!parent) continue;
+		const increment = node.tokens.slice(parent.tokens.length);
+		const versionIndex = increment.findIndex(isVersionToken);
+		const versionToken =
+			versionIndex >= 0 ? increment[versionIndex] : undefined;
+		const added = increment.filter((_, index) => index !== versionIndex);
+		const version = versionToken ?? parent.info.version;
+		const variantTokens = [...parent.info.variantTokens, ...added];
+		const familyRoot = parent.info.familyRoot.slice();
+		node.info = {
+			familyRoot,
+			groupStem: [
+				...familyRoot,
+				...(version ? [version] : []),
+				...variantTokens,
+			].join("-"),
+			isBase: false,
+			variantTokens,
+			...(version ? { version } : {}),
+		};
+	}
+	return nodes;
+}
+
+function recordNodeInfo(
+	record: CatalogRecord,
+	nodes: ReadonlyMap<string, Node>,
+) {
+	const node = nodes.get(record.exposed.join("-"));
+	if (!node) return record.info ?? nodeFallbackInfo(record);
+	if (!node.isBase && node.parent) {
+		const parent = node.parent;
+		const suffix = node.tokens.slice(parent.tokens.length);
+		const versioned = suffix.some(isVersionToken);
+		const priced = suffix.some((token) => token === "paid" || token === "free");
+		if (
+			suffix.length > 0 &&
+			!versioned &&
+			!priced &&
+			sameTokens(record.nameTokens, parent.tokens)
+		) {
+			return parent.info;
+		}
+	}
+	return node.info;
+}
+
+function nodeFallbackInfo(record: CatalogRecord): NodeInfo {
+	const tokens = record.exposed.length > 0 ? record.exposed : ["model"];
+	return {
+		familyRoot: tokens.slice(),
+		groupStem: tokens.join("-"),
+		isBase: true,
+		variantTokens: [],
+	};
+}
+
+function wireTagPart(packageName: string) {
+	const tag = wireGroupTag(packageName);
+	return tag ? `-${tag}` : "";
+}
+
+function groupKeyOf(record: CatalogRecord) {
+	return `${record.info.groupStem}${wireTagPart(record.package)}`;
+}
+
+function siblingKeyOf(group: Group) {
+	return `${group.familyRoot.join("-")}|${wireFamilyOf(group.package)}`;
+}
+
+function makeGroup(record: CatalogRecord): Group {
+	const info = record.info;
+	return {
+		family: info.groupStem,
+		familyRoot: info.familyRoot.slice(),
+		groupStem: info.groupStem,
+		isBase: info.isBase,
+		label: record.cleanName || record.name,
+		package: record.package,
+		records: [record],
+		routes: [],
+		score: -1,
+		stemTokens: info.groupStem.split("-"),
+		variantTokens: info.variantTokens.slice(),
+		...(info.version ? { version: info.version } : {}),
+	};
+}
+
+function recordIdStem(record: CatalogRecord) {
+	return stripTrailingFreeTokens(tokenize(record.modelID)).join("-");
+}
+
+function buildRoutesForGroup(
+	group: Group,
+	namespaces: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+	const byProvider = new Map<string, CatalogRecord[]>();
+	for (const record of group.records) {
+		const list = byProvider.get(record.providerID) ?? [];
+		list.push(record);
+		byProvider.set(record.providerID, list);
+	}
+	const routes: FamilyRoute[] = [];
+	const routeRecords = new Map<string, CatalogRecord>();
+	for (const [providerID, records] of byProvider) {
+		const paid = records.filter((record) => !record.free);
+		const free = records.filter((record) => record.free);
+		let chosen: CatalogRecord | undefined;
+		for (const candidate of paid) {
+			if (!chosen) {
+				chosen = candidate;
+				continue;
+			}
+			const candidateExact = recordIdStem(candidate) === group.groupStem;
+			const heldExact = recordIdStem(chosen) === group.groupStem;
+			if (candidateExact && !heldExact) {
+				chosen = candidate;
+			} else if (
+				candidateExact === heldExact &&
+				preferredSpelling(candidate, chosen, namespaces)
+			) {
+				chosen = candidate;
+			}
+		}
+		const freeRecord = free[0];
+		if (chosen) {
+			const freeVariant = freeVariantOf(freeRecord);
+			routes.push({
+				available: true,
+				baseURL: chosen.baseURL,
+				context: chosen.context,
+				contextSource: chosen.contextSource,
+				free: false,
+				...(freeVariant ? { freeVariant } : {}),
+				modelID: chosen.modelID,
+				name: chosen.name,
+				output: chosen.output,
+				package: chosen.package,
+				providerID,
+				variants: [...chosen.variants],
+			});
+			routeRecords.set(providerID, chosen);
+			continue;
+		}
+		if (freeRecord) {
+			routes.push({
+				available: true,
+				baseURL: freeRecord.baseURL,
+				context: freeRecord.context,
+				contextSource: freeRecord.contextSource,
+				free: true,
+				modelID: freeRecord.modelID,
+				name: freeRecord.name,
+				output: freeRecord.output,
+				package: freeRecord.package,
+				providerID,
+				variants: [...freeRecord.variants],
+			});
+			routeRecords.set(providerID, freeRecord);
+		}
+	}
+	group.routes = routes;
+	group.package = routes.some((route) => route.package === DEFAULT_PACKAGE)
+		? DEFAULT_PACKAGE
+		: (routes[0]?.package ?? group.records[0]?.package ?? group.package);
+	for (const record of group.records) {
+		const score =
+			(recordIdStem(record) === group.groupStem ? 2 : 0) +
+			(normalizeModel(record.cleanName) === group.groupStem ? 1 : 0);
+		if (record.kind === "declared" && score > group.score) {
+			group.score = score;
+			group.source = record.declared;
+		}
+	}
+	if (!group.source) {
+		const declared = group.records.find(
+			(record) => record.kind === "declared" && record.declared,
+		);
+		if (declared) group.source = declared.declared;
+	}
+	// Keep the source on a route that the row actually carries, preferring a
+	// billed record when one exists.
+	const carried = new Set(
+		[...routeRecords.values()]
+			.filter((record) => record.kind === "declared" && record.declared)
+			.map((record) => record.declared as ModelRecord),
+	);
+	if (carried.size > 0 && group.source && !carried.has(group.source)) {
+		const first = [...routeRecords.values()].find(
+			(record) => record.kind === "declared" && record.declared,
+		);
+		if (first?.declared) group.source = first.declared;
+	}
+}
+
+function selectBaseLabel(group: Group): string {
+	const ranked = group.records
+		.map((record, index) => ({
+			exactId: recordIdStem(record) === group.groupStem,
+			index,
+			record,
+			rootContained: isSubsequence(group.familyRoot, record.nameTokens),
+			titleCase: /[A-Z]/.test(record.cleanName),
+		}))
+		.filter((entry) => entry.record.cleanName.length > 0);
+	ranked.sort((left, right) => {
+		if (left.rootContained !== right.rootContained) {
+			return Number(right.rootContained) - Number(left.rootContained);
+		}
+		if (left.titleCase !== right.titleCase) {
+			return Number(right.titleCase) - Number(left.titleCase);
+		}
+		if (left.exactId !== right.exactId) {
+			return Number(right.exactId) - Number(left.exactId);
+		}
+		const lengthDiff =
+			left.record.cleanName.length - right.record.cleanName.length;
+		if (lengthDiff !== 0) return lengthDiff;
+		return left.index - right.index;
+	});
+	return ranked[0]?.record.cleanName ?? group.groupStem;
+}
+
+function suffixDisplayFromName(
+	cleanName: string,
+	rootTokens: readonly string[],
+	suffixTokens: readonly string[],
+): string | undefined {
+	const words = cleanName.split(/\s+/).filter(Boolean);
+	if (words.length === 0) return undefined;
+	const flat: string[] = [];
+	const wordEnds: number[] = [];
+	for (const word of words) {
+		flat.push(...tokenize(word));
+		wordEnds.push(flat.length);
+	}
+	const expected = [...rootTokens, ...suffixTokens];
+	if (!sameTokens(flat, expected)) return undefined;
+	const boundary = wordEnds.indexOf(rootTokens.length);
+	if (boundary < 0) return undefined;
+	const suffixWords = words.slice(boundary + 1);
+	return suffixWords.length > 0 ? suffixWords.join(" ") : undefined;
+}
+
+function displayToken(token: string) {
+	return token.length > 0
+		? `${token.charAt(0).toUpperCase()}${token.slice(1)}`
+		: token;
+}
+
+function selectVariantLabel(
+	group: Group,
+	baseLabel: string,
+	baseLabelTokens: readonly string[],
+): string {
+	const suffixTokens = [
+		...(group.version ? [group.version] : []),
+		...group.variantTokens,
+	];
+	const nonNumericMarker =
+		group.version === undefined &&
+		group.variantTokens.length > 0 &&
+		group.variantTokens.every((token) => !isVersionToken(token));
+	if (nonNumericMarker) {
+		const matching = group.records.find(
+			(record) =>
+				record.cleanName.length > 0 &&
+				sameTokens(record.nameTokens, baseLabelTokens),
+		);
+		if (matching) return matching.cleanName;
+	}
+	const ranked = group.records
+		.map((record, index) => {
+			const suffix = suffixDisplayFromName(
+				record.cleanName,
+				group.familyRoot,
+				suffixTokens,
+			);
+			return { index, record, suffix };
+		})
+		.filter(
+			(
+				entry,
+			): entry is { index: number; record: CatalogRecord; suffix: string } =>
+				entry.suffix !== undefined,
+		)
+		.sort((left, right) => {
+			const leftTitle = /[A-Z]/.test(left.record.cleanName);
+			const rightTitle = /[A-Z]/.test(right.record.cleanName);
+			if (leftTitle !== rightTitle) {
+				return Number(rightTitle) - Number(leftTitle);
+			}
+			return left.index - right.index;
+		});
+	if (ranked[0]) return `${baseLabel} ${ranked[0].suffix}`;
+	const fallback = suffixTokens.map(displayToken).join(" ");
+	return fallback ? `${baseLabel} ${fallback}` : baseLabel;
+}
+
 function mergeByTitle(groups: Map<string, Group>) {
 	const kept = new Map<string, Group>();
 	const alias = new Map<string, string>();
@@ -336,7 +907,9 @@ function mergeByTitle(groups: Map<string, Group>) {
 		const price = rowPriceTags(group.routes);
 		let target: string | undefined;
 		for (const [candidateKey, candidate] of kept) {
-			if (candidate.package !== group.package) continue;
+			if (wireFamilyOf(candidate.package) !== wireFamilyOf(group.package)) {
+				continue;
+			}
 			if (normalizeModel(candidate.label) !== title) continue;
 			if (rowPriceTags(candidate.routes) !== price) continue;
 			target = candidateKey;
@@ -353,8 +926,6 @@ function mergeByTitle(groups: Map<string, Group>) {
 			continue;
 		}
 		for (const route of group.routes) {
-			// Two spellings of the same id from one provider are one target; the
-			// one that spells the family exactly is the one kept, as above.
 			const same = existing.routes.findIndex(
 				(entry) => entry.providerID === route.providerID,
 			);
@@ -364,7 +935,7 @@ function mergeByTitle(groups: Map<string, Group>) {
 			}
 			if (
 				normalizeModel(route.modelID) === existing.family &&
-				normalizeModel(existing.routes[same].modelID) !== existing.family
+				normalizeModel(existing.routes[same]?.modelID ?? "") !== existing.family
 			) {
 				existing.routes[same] = route;
 			}
@@ -372,21 +943,13 @@ function mergeByTitle(groups: Map<string, Group>) {
 		if (group.score > existing.score) {
 			existing.label = group.label;
 			existing.score = group.score;
-			existing.source = group.source;
+			if (group.source) existing.source = group.source;
 		}
 		alias.set(key, target);
 	}
 	return { alias, groups: kept };
 }
 
-/**
- * Give rows that still share a title a title of their own.
- *
- * Two rows matching every vector but the price — `Hy3` and `Hy3 (paid)` — are
- * real choices, and the picker has to say which is which. The word that tells
- * them apart is whatever a key adds past the words every key in the group
- * shares; the key that adds nothing keeps the plain title.
- */
 function distinguishTitles(groups: Map<string, Group>) {
 	const byTitle = new Map<string, string[]>();
 	for (const [key, group] of groups) {
@@ -397,7 +960,9 @@ function distinguishTitles(groups: Map<string, Group>) {
 	}
 	for (const keys of byTitle.values()) {
 		if (keys.length < 2) continue;
-		const words = keys.map((key) => modelFamily(key).split("-"));
+		const words = keys.map(
+			(key) => groups.get(key)?.stemTokens ?? key.split("-"),
+		);
 		let shared = 0;
 		while (words.every((list) => list[shared] === words[0]?.[shared])) {
 			shared += 1;
@@ -410,6 +975,229 @@ function distinguishTitles(groups: Map<string, Group>) {
 			group.label = `${group.label} (${note})`;
 		}
 	}
+}
+
+function variantDistance(
+	left: readonly string[],
+	right: readonly string[],
+): number {
+	const leftSet = new Set(left);
+	const rightSet = new Set(right);
+	let distance = 0;
+	for (const token of leftSet) if (!rightSet.has(token)) distance += 1;
+	for (const token of rightSet) if (!leftSet.has(token)) distance += 1;
+	return distance;
+}
+
+function versionValue(token: string) {
+	const value = Number(token);
+	return Number.isFinite(value) ? value : 0;
+}
+
+function compareVersionDesc(left: Group, right: Group) {
+	const diff =
+		versionValue(right.version ?? "0") - versionValue(left.version ?? "0");
+	return diff !== 0 ? diff : left.groupStem.localeCompare(right.groupStem);
+}
+
+/**
+ * Semantic version tokens under a shared exposed root, such as `5.3`, `5.2`,
+ * `4.1` or `4`. Build numbers (`1017`, `1214`) stay version tokens, so they do
+ * not participate in this signature and keep their existing build fallback.
+ */
+function semanticVersionTokens(group: Group): string[] {
+	return group.variantTokens.filter(
+		(token) => !isVersionToken(token) && /^v?\d+(?:\.\d+)*$/i.test(token),
+	);
+}
+
+/**
+ * Whether two sibling groups may be automatic fallbacks for each other.
+ *
+ * Semantic versions are separate model lines: a semantic-version selection
+ * accepts only non-base candidates with the same semantic signature, and a
+ * non-semantic selection rejects semantic-version candidates. Build-number
+ * groups have empty signatures and keep their existing lower-version/base
+ * fallback within the build-version family.
+ */
+function semanticCompatible(selected: Group, candidate: Group): boolean {
+	const selectedTokens = semanticVersionTokens(selected);
+	const candidateTokens = semanticVersionTokens(candidate);
+	if (selectedTokens.length > 0) {
+		return !candidate.isBase && sameTokens(selectedTokens, candidateTokens);
+	}
+	return candidateTokens.length === 0;
+}
+
+function candidateGroupsFor(
+	group: Group,
+	siblings: readonly Group[],
+): Array<{ cls: number; group: Group }> {
+	if (group.isBase) return [{ cls: 0, group }];
+	const compatible = siblings.filter(
+		(candidate) => candidate !== group && semanticCompatible(group, candidate),
+	);
+	const result: Array<{ cls: number; group: Group }> = [{ cls: 0, group }];
+	const bases = compatible
+		.filter((candidate) => candidate.isBase)
+		.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
+	if (group.version !== undefined) {
+		const selected = group.version;
+		const selectedValue = versionValue(selected);
+		const allowed = compatible.filter(
+			(candidate) =>
+				!candidate.isBase &&
+				candidate.version !== undefined &&
+				versionValue(candidate.version) <= selectedValue,
+		);
+		const class1 = allowed
+			.filter(
+				(candidate) =>
+					candidate.version === selected &&
+					!sameTokens(candidate.variantTokens, group.variantTokens),
+			)
+			.sort((left, right) => {
+				const distance =
+					variantDistance(left.variantTokens, group.variantTokens) -
+					variantDistance(right.variantTokens, group.variantTokens);
+				if (distance !== 0) return distance;
+				const count = left.variantTokens.length - right.variantTokens.length;
+				if (count !== 0) return count;
+				return left.groupStem.localeCompare(right.groupStem);
+			});
+		const class2 = allowed
+			.filter(
+				(candidate) =>
+					candidate.version !== undefined &&
+					versionValue(candidate.version) < selectedValue &&
+					sameTokens(candidate.variantTokens, group.variantTokens),
+			)
+			.sort(compareVersionDesc);
+		const class3 = compatible
+			.filter(
+				(candidate) =>
+					!candidate.isBase &&
+					candidate.version === undefined &&
+					sameTokens(candidate.variantTokens, group.variantTokens),
+			)
+			.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
+		const class4 = allowed
+			.filter(
+				(candidate) =>
+					candidate.version !== undefined &&
+					versionValue(candidate.version) < selectedValue &&
+					!sameTokens(candidate.variantTokens, group.variantTokens),
+			)
+			.sort((left, right) => {
+				const version =
+					versionValue(right.version ?? "0") -
+					versionValue(left.version ?? "0");
+				if (version !== 0) return version;
+				const distance =
+					variantDistance(left.variantTokens, group.variantTokens) -
+					variantDistance(right.variantTokens, group.variantTokens);
+				if (distance !== 0) return distance;
+				const count = left.variantTokens.length - right.variantTokens.length;
+				if (count !== 0) return count;
+				return left.groupStem.localeCompare(right.groupStem);
+			});
+		const class5 = compatible
+			.filter(
+				(candidate) =>
+					!candidate.isBase &&
+					candidate.version === undefined &&
+					!sameTokens(candidate.variantTokens, group.variantTokens),
+			)
+			.sort((left, right) => {
+				const distance =
+					variantDistance(left.variantTokens, group.variantTokens) -
+					variantDistance(right.variantTokens, group.variantTokens);
+				if (distance !== 0) return distance;
+				const count = left.variantTokens.length - right.variantTokens.length;
+				if (count !== 0) return count;
+				return left.groupStem.localeCompare(right.groupStem);
+			});
+		for (const [cls, list] of [
+			[1, class1],
+			[2, class2],
+			[3, class3],
+			[4, class4],
+			[5, class5],
+		] as const) {
+			for (const candidate of list) result.push({ cls, group: candidate });
+		}
+		for (const candidate of bases) result.push({ cls: 9, group: candidate });
+		return result;
+	}
+	const explicit = compatible.filter(
+		(candidate) => !candidate.isBase && candidate.version !== undefined,
+	);
+	const versionless = compatible.filter(
+		(candidate) => !candidate.isBase && candidate.version === undefined,
+	);
+	const class1 = explicit
+		.filter((candidate) =>
+			sameTokens(candidate.variantTokens, group.variantTokens),
+		)
+		.sort(compareVersionDesc);
+	const class2 = explicit
+		.filter(
+			(candidate) => !sameTokens(candidate.variantTokens, group.variantTokens),
+		)
+		.sort((left, right) => {
+			const distance =
+				variantDistance(left.variantTokens, group.variantTokens) -
+				variantDistance(right.variantTokens, group.variantTokens);
+			if (distance !== 0) return distance;
+			const version =
+				versionValue(right.version ?? "0") - versionValue(left.version ?? "0");
+			if (version !== 0) return version;
+			const count = left.variantTokens.length - right.variantTokens.length;
+			if (count !== 0) return count;
+			return left.groupStem.localeCompare(right.groupStem);
+		});
+	const class3 = versionless
+		.filter(
+			(candidate) => !sameTokens(candidate.variantTokens, group.variantTokens),
+		)
+		.sort((left, right) => {
+			const distance =
+				variantDistance(left.variantTokens, group.variantTokens) -
+				variantDistance(right.variantTokens, group.variantTokens);
+			if (distance !== 0) return distance;
+			const count = left.variantTokens.length - right.variantTokens.length;
+			if (count !== 0) return count;
+			return left.groupStem.localeCompare(right.groupStem);
+		});
+	for (const [cls, list] of [
+		[1, class1],
+		[2, class2],
+		[3, class3],
+	] as const) {
+		for (const candidate of list) result.push({ cls, group: candidate });
+	}
+	for (const candidate of bases) result.push({ cls: 9, group: candidate });
+	return result;
+}
+
+function candidateRoutesFor(
+	group: Group,
+	siblings: readonly Group[],
+	db: Database,
+) {
+	const ordered = candidateGroupsFor(group, siblings);
+	const seen = new Set<string>();
+	const candidates: FamilyRoute[] = [];
+	for (const entry of ordered) {
+		const selected = new Set<string>();
+		for (const route of entry.group.routes) {
+			if (seen.has(route.providerID)) continue;
+			selected.add(route.providerID);
+			candidates.push({ ...route, candidateClass: entry.cls });
+		}
+		for (const providerID of selected) seen.add(providerID);
+	}
+	return sortRoutes(candidates, db);
 }
 
 /**
@@ -463,6 +1251,7 @@ export async function loadCatalog(
 		const known = providerMeta.get(model.providerID);
 		providerMeta.set(model.providerID, {
 			baseURL: stripTrailingSlash(baseURL),
+			name: known?.name,
 			package: known?.package ?? model.package,
 		});
 	}
@@ -481,27 +1270,6 @@ export async function loadCatalog(
 		if (listed.length > 0) remote.set(providerID, [...listed]);
 	}
 
-	// A provider often offers the same model twice, once paid and once with a
-	// free marker. Which one is sent is a per-credential decision, so the row
-	// carries the free spelling alongside the paid one and routing picks between
-	// them; a credential told to spend nothing is pointed at the sibling.
-	const freeSiblings = new Map<string, ModelRecord>();
-	for (const model of models.data) {
-		if (!connectorIDs.has(model.providerID)) continue;
-		const modelBaseURL =
-			model.settings?.baseURL ?? providerMeta.get(model.providerID)?.baseURL;
-		if (typeof modelBaseURL !== "string") continue;
-		if (!isFreeModel({ cost: model.cost, modelID: model.modelID })) continue;
-		const base = freeBase(model.modelID);
-		if (!base || base === modelFamily(model.modelID)) continue;
-		freeSiblings.set(
-			`${model.providerID}:${base}:${model.package ?? ""}`,
-			model,
-		);
-	}
-
-	const groups = new Map<string, Group>();
-
 	// Which vendors each id namespace sells. A namespace that hosts many
 	// vendors bundles them (a subscription tier); a vendor's own namespace hosts
 	// only itself (sold against credits). This is what tells the two spellings
@@ -515,93 +1283,59 @@ export async function loadCatalog(
 		namespaces.set(head, set);
 	}
 
+	const declaredRecords: CatalogRecord[] = [];
 	for (const model of models.data) {
 		const providerID = model.providerID;
 		if (providerID === BALANCER_PROVIDER_ID) continue;
 		if (!connectorIDs.has(providerID)) continue;
 		if (model.type && model.type !== "chat") continue;
 		if (model.enabled === false) continue;
-
-		const baseURL =
-			model.settings?.baseURL ?? providerMeta.get(providerID)?.baseURL;
-		if (typeof baseURL !== "string") continue;
-
-		const family = modelFamily(model.modelID);
-		if (!family) continue;
-
+		const baseURL = stripTrailingSlash(
+			model.settings?.baseURL ?? providerMeta.get(providerID)?.baseURL ?? "",
+		);
+		if (!baseURL) continue;
+		if (!modelFamily(model.modelID)) continue;
+		const idTokens = stripTrailingFreeTokens(tokenize(model.modelID));
+		if (idTokens.length === 0) continue;
 		const pkg =
 			model.package ?? providerMeta.get(providerID)?.package ?? DEFAULT_PACKAGE;
-		const tagged = pkg !== DEFAULT_PACKAGE;
-		const key = tagged ? `${family}-${packageTag(pkg)}` : family;
-		const group = groups.get(key) ?? {
-			family,
-			label: model.name ?? model.modelID,
-			package: pkg,
-			routes: [],
-			score: -1,
-		};
-
-		const free = isFreeModel({ cost: model.cost, modelID: model.modelID });
-		const sibling = free
-			? undefined
-			: freeSiblings.get(`${providerID}:${family}:${pkg}`);
-		const route: FamilyRoute = {
-			available: true,
-			baseURL: stripTrailingSlash(baseURL),
+		const providerName = providerMeta.get(providerID)?.name;
+		const rawName = model.name ?? model.modelID;
+		const cleaned = cleanDisplay(rawName, providerID, providerName, idTokens);
+		const namespaced = /^[^/]+\//.test(model.modelID);
+		const exposed =
+			!namespaced && isSubsequence(idTokens, cleaned.tokens)
+				? cleaned.tokens
+				: idTokens;
+		declaredRecords.push({
+			baseURL,
+			cleanName: cleaned.cleanName,
 			context: model.limit?.context,
 			contextSource: model.limit?.context ? "declared" : "unknown",
-			free,
-			...(sibling && typeof sibling.settings?.baseURL === "string"
-				? {
-						freeVariant: {
-							baseURL: stripTrailingSlash(sibling.settings.baseURL),
-							context: sibling.limit?.context,
-							modelID: sibling.modelID,
-							name: sibling.name ?? sibling.modelID,
-							output: sibling.limit?.output,
-						},
-					}
-				: {}),
+			declared: model,
+			exposed,
+			free: isFreeModel({ cost: model.cost, modelID: model.modelID }),
+			idTokens,
+			info: {
+				familyRoot: [],
+				groupStem: "",
+				isBase: false,
+				variantTokens: [],
+			},
+			kind: "declared",
 			modelID: model.modelID,
-			name: model.name ?? model.modelID,
+			name: rawName,
+			nameTokens: cleaned.tokens,
 			output: model.limit?.output,
 			package: pkg,
 			providerID,
+			providerName,
 			variants: (model.variants ?? []) as Variant[],
-		};
-
-		// Prefer the untagged spelling when one connector offers both.
-		const exact = normalizeModel(route.modelID) === family;
-		const taggedRoute = group.routes.findIndex(
-			(entry) => entry.providerID === providerID,
-		);
-		if (taggedRoute >= 0) {
-			const held = group.routes[taggedRoute];
-			if (exact && held && preferredSpelling(route, held, namespaces)) {
-				group.routes[taggedRoute] = route;
-			}
-		} else {
-			group.routes.push(route);
-		}
-
-		// The row reads like the connector that spells both the id and the label
-		// without a build tag, never like whichever provider was listed first.
-		const name = model.name ?? model.modelID;
-		const score =
-			(normalizeModel(route.modelID) === family ? 2 : 0) +
-			(normalizeModel(name) === family ? 1 : 0);
-		if (!group.source || score > group.score) {
-			group.label = name;
-			group.score = score;
-			group.source = model;
-		}
-
-		groups.set(key, group);
+		});
 	}
 
-	// A model the provider publishes but `opencode.json` does not mention. It is
-	// the provider's own answer, so it is routable: the baseURL comes from a
-	// sibling record of the same provider, and the window is the provider's own.
+	const remoteRecords = new Map<string, CatalogRecord[]>();
+	const declaredCounts = new Map<string, number>();
 	for (const [providerID, listed] of remote) {
 		const meta = providerMeta.get(providerID);
 		const sibling =
@@ -623,86 +1357,149 @@ export async function loadCatalog(
 				? stripTrailingSlash(sibling.settings.baseURL)
 				: undefined);
 		if (!baseURL) continue;
-		const pkg = sibling?.package ?? meta?.package ?? DEFAULT_PACKAGE;
-
-		// A provider that declares no models of its own is catalogue-only, and
-		// the feed is the only thing that can give it rows. One that declares
-		// models has already said which catalogue it sells: Cline publishes its
-		// 15 ClinePass models in the config and a separate pay-per-use feed of
-		// 446 credit ids, and taking the feed as rows made 446 rows that could
-		// only answer "insufficient credits". Discovery still supplies windows
-		// and prices for ids the config already names, which is evidence, not a
-		// source of new rows.
+		const providerPackage =
+			sibling?.package ?? meta?.package ?? DEFAULT_PACKAGE;
 		const declaredCount = models.data.filter(
 			(model) => model.providerID === providerID,
 		).length;
-
+		declaredCounts.set(providerID, declaredCount);
+		const providerName = meta?.name;
+		const list: CatalogRecord[] = [];
 		for (const entry of listed) {
 			if (!isChatCatalogueEntry(entry.id)) continue;
-			const family = modelFamily(entry.id);
-			if (!family) continue;
-			const entryPackage = wirePackage(pkg, entry.endpoints);
-			const tagged = entryPackage !== DEFAULT_PACKAGE;
-			const key = tagged ? `${family}-${packageTag(entryPackage)}` : family;
-			if (declaredCount > 0 && !groups.has(key)) continue;
-			const group = groups.get(key) ?? {
-				family,
-				label: entry.name ?? entry.id,
-				package: entryPackage,
-				routes: [],
-				score: -1,
-			};
-			// The provider's own entry replaces the host's record for this id,
-			// window included. A host record always carries a window — it fills
-			// its default into every connector — so a model the provider lists
-			// without one looks like a measured window when it is only the
-			// host's fallback. Trusting that number made the balancer cut a
-			// conversation SayGM could hold: 200k declared, 337k answered.
-			// Where the provider publishes no catalogue at all there is no entry
-			// here, and the declared window still stands.
-			// Where the provider lists the same family twice with different
-			// build tags, the row keeps the one whose id spells the family
-			// exactly.
-			const same = group.routes.findIndex(
-				(route) => route.providerID === providerID,
-			);
-			if (same >= 0) {
-				const current = group.routes[same];
-				const exact = normalizeModel(entry.id) === family;
-				const currentExact = normalizeModel(current.modelID) === family;
-				if (currentExact && !exact) {
-					groups.set(key, group);
-					continue;
-				}
-				group.routes[same] = {
-					...current,
-					baseURL,
-					context: entry.context,
-					contextSource: entry.context ? "published" : "unknown",
-					modelID: entry.id,
-					name: entry.name ?? current.name ?? entry.id,
-					output: entry.output ?? current.output,
-					package: entryPackage,
-				};
-				groups.set(key, group);
-				continue;
-			}
-			group.routes.push({
-				available: true,
+			if (!modelFamily(entry.id)) continue;
+			const entryPackage = wirePackage(providerPackage, entry.endpoints);
+			const idTokens = stripTrailingFreeTokens(tokenize(entry.id));
+			if (idTokens.length === 0) continue;
+			const rawName = entry.name ?? entry.id;
+			const cleaned = cleanDisplay(rawName, providerID, providerName, idTokens);
+			const namespaced = /^[^/]+\//.test(entry.id);
+			const exposed =
+				!namespaced && isSubsequence(idTokens, cleaned.tokens)
+					? cleaned.tokens
+					: idTokens;
+			list.push({
 				baseURL,
+				cleanName: cleaned.cleanName,
 				context: entry.context,
 				contextSource: entry.context ? "published" : "unknown",
+				exposed,
 				free: isFreeID(entry.id),
+				idTokens,
+				info: {
+					familyRoot: [],
+					groupStem: "",
+					isBase: false,
+					variantTokens: [],
+				},
+				kind: "remote",
 				modelID: entry.id,
-				name: entry.name ?? entry.id,
+				name: rawName,
+				nameTokens: cleaned.tokens,
 				output: entry.output,
 				package: entryPackage,
 				providerID,
+				providerName,
+				publishedName: entry.name,
 				variants: [],
 			});
-			group.routes.sort(paidFirst);
-			groups.set(key, group);
 		}
+		if (list.length > 0) remoteRecords.set(providerID, list);
+	}
+
+	const allRecords = [...declaredRecords];
+	for (const list of remoteRecords.values()) allRecords.push(...list);
+	const nodes = buildNodeInfos(allRecords);
+	for (const record of allRecords) {
+		record.info = recordNodeInfo(record, nodes);
+	}
+
+	// A provider often offers the same model twice, once paid and once with a
+	// free marker. Which one is sent is a per-credential decision, so the row
+	// carries the free spelling alongside the paid one and routing picks between
+	// them; a credential told to spend nothing is pointed at the sibling.
+	const freeSiblings = new Map<string, CatalogRecord>();
+	for (const record of allRecords) {
+		if (!record.free) continue;
+		const key = `${record.providerID}:${record.info.groupStem}:${wireFamilyOf(record.package)}`;
+		if (!freeSiblings.has(key)) freeSiblings.set(key, record);
+	}
+
+	const groups = new Map<string, Group>();
+	const addRecord = (record: CatalogRecord) => {
+		const key = groupKeyOf(record);
+		let group = groups.get(key);
+		if (!group) {
+			group = makeGroup(record);
+			groups.set(key, group);
+		} else {
+			group.records.push(record);
+		}
+	};
+
+	for (const record of declaredRecords) addRecord(record);
+
+	// A provider that declares no models of its own is catalogue-only, and the
+	// feed is the only thing that can give it rows. One that declares models has
+	// already said which catalogue it sells: Cline publishes its 15 ClinePass
+	// models in the config and a separate pay-per-use feed of 446 credit ids,
+	// and taking the feed as rows made 446 rows that could only answer
+	// "insufficient credits". Discovery still supplies windows and prices for
+	// ids the config already names, which is evidence, not a source of new rows.
+	for (const [providerID, list] of remoteRecords) {
+		if ((declaredCounts.get(providerID) ?? 0) > 0) continue;
+		for (const record of list) addRecord(record);
+	}
+
+	for (const [providerID, list] of remoteRecords) {
+		if ((declaredCounts.get(providerID) ?? 0) === 0) continue;
+		for (const record of list) {
+			const declared = declaredRecords.find(
+				(candidate) =>
+					candidate.providerID === providerID &&
+					candidate.modelID === record.modelID &&
+					sameWire(candidate.package, record.package),
+			);
+			if (declared) {
+				// The provider's own entry replaces the host's record for this id,
+				// window included, without moving it to a key computed from the
+				// remote display name.
+				declared.baseURL = record.baseURL;
+				declared.context = record.context;
+				declared.contextSource = record.contextSource;
+				declared.name = record.publishedName ?? declared.name;
+				declared.output = record.output ?? declared.output;
+				declared.package = record.package;
+				continue;
+			}
+			const key = groupKeyOf(record);
+			const group = groups.get(key);
+			if (!group) continue;
+			group.records.push(record);
+		}
+	}
+
+	for (const group of groups.values()) {
+		buildRoutesForGroup(group, namespaces);
+	}
+	for (const [key, group] of [...groups]) {
+		if (group.routes.length === 0) groups.delete(key);
+	}
+
+	const baseLabels = new Map<string, string>();
+	for (const group of groups.values()) {
+		if (!group.isBase) continue;
+		const label = selectBaseLabel(group);
+		group.label = label;
+		baseLabels.set(siblingKeyOf(group), label);
+	}
+	for (const group of groups.values()) {
+		if (group.isBase) continue;
+		const siblingKey = siblingKeyOf(group);
+		const baseLabel =
+			baseLabels.get(siblingKey) ??
+			group.familyRoot.map(displayToken).join(" ");
+		group.label = selectVariantLabel(group, baseLabel, tokenize(baseLabel));
 	}
 
 	// Every id spelling has been grouped; now merge the groups that are the one
@@ -710,15 +1507,26 @@ export async function loadCatalog(
 	const merged = mergeByTitle(groups);
 	distinguishTitles(merged.groups);
 
+	const siblingIndex = new Map<string, Group[]>();
+	for (const group of merged.groups.values()) {
+		const siblingKey = siblingKeyOf(group);
+		const list = siblingIndex.get(siblingKey) ?? [];
+		list.push(group);
+		siblingIndex.set(siblingKey, list);
+	}
+
 	const families: ModelFamily[] = [];
 	const sources = new Map<string, ModelRecord>();
 	for (const [key, group] of merged.groups) {
+		const siblings = siblingIndex.get(siblingKeyOf(group)) ?? [group];
+		const candidates = candidateRoutesFor(group, siblings, db);
 		families.push({
+			exactRoutes: group.routes.slice(),
 			key,
 			name: `${group.label}${labelSuffix(group.package)}`,
 			package: group.package,
-			routes: group.routes,
-			targets: group.routes,
+			routes: candidates,
+			targets: candidates,
 			// The picker offers one ladder for the row. Merging it here means a
 			// level `saygm` has but `cline-pass` spells differently is still
 			// selectable, and routing translates it target by target.
@@ -752,13 +1560,22 @@ export async function loadCatalog(
 			const listed = listedByRef.get(`${target.providerID}:${target.modelID}`);
 			// The stored id may be paid while the credential serving it is told to
 			// spend nothing, in which case the provider's free spelling is what is
-			// sent. Carry it on the target so routing can swap it in.
-			const family = modelFamily(normalizeModel(target.modelID));
-			const sibling = family
-				? freeSiblings.get(
-						`${target.providerID}:${family}:${record?.package ?? ""}`,
-					)
-				: undefined;
+			// sent. Carry it on the target so routing can swap it in. The lookup
+			// is the free-stripped group stem, so a stored 1214 target pairs with
+			// the provider's 1214 free sibling rather than the base family's.
+			const targetFree = record
+				? isFreeModel({ cost: record.cost, modelID: target.modelID })
+				: isFreeID(target.modelID);
+			const stem = stripTrailingFreeTokens(tokenize(target.modelID)).join("-");
+			const sibling =
+				!targetFree && stem
+					? freeSiblings.get(
+							`${target.providerID}:${stem}:${wireFamilyOf(
+								record?.package ?? chain.package,
+							)}`,
+						)
+					: undefined;
+			const freeVariant = freeVariantOf(sibling);
 			const context = listed?.context ?? record?.limit?.context;
 			const contextSource: ContextSource = listed
 				? listed.context
@@ -775,17 +1592,7 @@ export async function loadCatalog(
 				free: record
 					? isFreeModel({ cost: record.cost, modelID: target.modelID })
 					: undefined,
-				...(sibling && typeof sibling.settings?.baseURL === "string"
-					? {
-							freeVariant: {
-								baseURL: stripTrailingSlash(sibling.settings.baseURL),
-								context: sibling.limit?.context,
-								modelID: sibling.modelID,
-								name: sibling.name ?? sibling.modelID,
-								output: sibling.limit?.output,
-							},
-						}
-					: {}),
+				...(freeVariant ? { freeVariant } : {}),
 				modelID: target.modelID,
 				name: listed?.name ?? record?.name ?? target.modelID,
 				output: listed?.output ?? record?.limit?.output,
@@ -815,6 +1622,7 @@ export async function loadCatalog(
 		}
 
 		families.push({
+			exactRoutes: [],
 			key: chain.familyKey,
 			name,
 			package: chain.package,
@@ -858,20 +1666,22 @@ export function isChatCatalogueEntry(id: string) {
 	);
 }
 
-/** Paid spelling before the free one, so a family keeps the model it bills for. */
-function paidFirst(left: { modelID: string }, right: { modelID: string }) {
-	const free = (model: { modelID: string }) =>
-		/(^|[/:_-])free$/i.test(model.modelID);
-	return Number(free(left)) - Number(free(right));
-}
-
 export function resolveChain(db: Database, family: ModelFamily): FamilyRoute[] {
 	return family.stored
 		? family.targets.slice()
 		: sortRoutes(family.targets, db);
 }
 
-/** Sort routes by the user's provider priority, then by name. */
+/**
+ * Sort routes by provider priority first, then by candidate class within one
+ * provider.
+ *
+ * Provider/credential priority is authoritative for automatic rows: each
+ * provider keeps its slot in the credential order, and candidate class only
+ * picks which candidate that provider contributes (closest first) and orders
+ * routes inside that one provider. Providers missing from the order fall back
+ * to provider id.
+ */
 export function sortRoutes(
 	routes: readonly FamilyRoute[],
 	db: Database,
@@ -880,9 +1690,10 @@ export function sortRoutes(
 	return routes.slice().sort((a, b) => {
 		const left = order.get(a.providerID) ?? Number.MAX_SAFE_INTEGER;
 		const right = order.get(b.providerID) ?? Number.MAX_SAFE_INTEGER;
-		return left === right
-			? a.providerID.localeCompare(b.providerID)
-			: left - right;
+		if (left !== right) return left - right;
+		const providerDiff = a.providerID.localeCompare(b.providerID);
+		if (providerDiff !== 0) return providerDiff;
+		return (a.candidateClass ?? 0) - (b.candidateClass ?? 0);
 	});
 }
 

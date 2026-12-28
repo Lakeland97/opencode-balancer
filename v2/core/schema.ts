@@ -424,6 +424,60 @@ function recreateSettings(db: Database) {
     `);
 }
 
+function recreateModelChainTargets(db: Database) {
+	const rows = selectExisting(db, "model_chain_targets", [
+		"family_key",
+		"position",
+		"provider_id",
+		"model_id",
+		"base_url",
+	]);
+
+	db.exec(`
+        DROP TABLE IF EXISTS model_chain_targets_new;
+        CREATE TABLE model_chain_targets_new (
+            family_key TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            PRIMARY KEY (family_key, provider_id, model_id)
+        );
+    `);
+
+	const insert = db.query<unknown, [string, number, string, string, string]>(
+		`INSERT OR REPLACE INTO model_chain_targets_new
+             (family_key, position, provider_id, model_id, base_url)
+         VALUES (?, ?, ?, ?, ?)`,
+	);
+	for (const row of rows) {
+		if (
+			typeof row.family_key !== "string" ||
+			typeof row.provider_id !== "string" ||
+			typeof row.model_id !== "string" ||
+			typeof row.base_url !== "string"
+		) {
+			continue;
+		}
+		const position =
+			typeof row.position === "number" && Number.isInteger(row.position)
+				? row.position
+				: 0;
+		insert.run(
+			row.family_key,
+			position,
+			row.provider_id,
+			row.model_id,
+			row.base_url,
+		);
+	}
+
+	db.exec(`
+        DROP TABLE IF EXISTS model_chain_targets;
+        ALTER TABLE model_chain_targets_new RENAME TO model_chain_targets;
+    `);
+}
+
 const requiredColumns: Record<string, string[]> = {
 	accounts: [
 		"provider_id",
@@ -510,7 +564,7 @@ export function migrate(db: Database) {
 	// Server and TUI plugin instances migrate the same database concurrently on
 	// every opencode start; recreating tables when nothing changed turns that
 	// into a lock/drop race ("database is locked", "no such table: accounts_new").
-	if (hasMigration(db, 1) && schemaIsCurrent(db)) return;
+	if (hasMigration(db, 1) && hasMigration(db, 2) && schemaIsCurrent(db)) return;
 
 	const apply = db.transaction(() => {
 		db.exec(`
@@ -526,7 +580,7 @@ export function migrate(db: Database) {
                 provider_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 base_url TEXT NOT NULL,
-                PRIMARY KEY (family_key, provider_id)
+                PRIMARY KEY (family_key, provider_id, model_id)
             );
         `);
 		recreateAccounts(db);
@@ -536,11 +590,17 @@ export function migrate(db: Database) {
 		recreateEvents(db);
 		recreateProviderPriority(db);
 		recreateSettings(db);
+		recreateModelChainTargets(db);
 
 		if (!hasMigration(db, 1)) {
 			db.query(
 				"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
 			).run(1, Date.now());
+		}
+		if (!hasMigration(db, 2)) {
+			db.query(
+				"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			).run(2, Date.now());
 		}
 	});
 

@@ -7,6 +7,109 @@ export type ChainTarget = {
 	baseURL: string;
 };
 
+/**
+ * Wire-protocol families for packages proven to speak the same request shape.
+ *
+ * A chain row stores the package its targets are routed with, but a provider
+ * may publish its own package even when it implements a protocol another
+ * package already names: Deep Infra's package uses `OpenAIChat.protocol`
+ * directly, and `openai-compatible` reuses that protocol end to end. Grouping
+ * them lets a chat row list and add Deep Infra models.
+ *
+ * Only packages whose protocols are identical are merged. Open Responses and
+ * OpenAI Responses share an endpoint but not a body, and Gemini generateContent
+ * and Google interactions are different calls, so each keeps its own family.
+ * Anything not listed falls back to its exact package string, which preserves
+ * the old exact-match behavior for native protocols such as Mistral, Bedrock
+ * or Cohere.
+ */
+export const WIRE_FAMILIES: Readonly<Record<string, string>> = {
+	"@opencode/ai/providers/anthropic": "anthropic",
+	"@opencode/ai/providers/anthropic-compatible": "anthropic",
+	"@opencode/ai/providers/deepinfra": "chat",
+	"@opencode/ai/providers/google": "google-gemini",
+	"@opencode/ai/providers/google/interactions": "google-interactions",
+	"@opencode/ai/providers/openai-compatible": "chat",
+	"@opencode/ai/providers/openai-compatible-responses": "open-responses",
+	"@opencode/ai/providers/openai-compatible/responses": "open-responses",
+	"@opencode/ai/providers/openai/chat": "chat",
+	"@opencode/ai/providers/openai/responses": "openai-responses",
+};
+
+/** The protocol family a package speaks, or its exact string when unknown. */
+export function wireFamilyOf(packageName: string | undefined): string {
+	return WIRE_FAMILIES[packageName ?? ""] ?? `package:${packageName ?? ""}`;
+}
+
+/** Whether two packages speak the same wire protocol. */
+export function sameWire(
+	left: string | undefined,
+	right: string | undefined,
+): boolean {
+	return wireFamilyOf(left) === wireFamilyOf(right);
+}
+
+/** The unique key suffix for a wire family; chat stays untagged. */
+export function wireGroupTag(packageName: string | undefined): string {
+	const family = wireFamilyOf(packageName);
+	if (family === "chat") return "";
+	if (
+		family === "anthropic" ||
+		family === "open-responses" ||
+		family === "openai-responses" ||
+		family === "google-gemini" ||
+		family === "google-interactions"
+	) {
+		return family;
+	}
+	const pkg = family.startsWith("package:") ? family.slice(8) : family;
+	const sanitized = pkg
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	return `package-${sanitized || "unknown"}`;
+}
+
+/** The human-readable label suffix for a wire family. */
+export function wireLabelTag(packageName: string | undefined): string {
+	const family = wireFamilyOf(packageName);
+	if (family === "chat") return "";
+	if (family === "anthropic") return "anthropic";
+	if (family === "open-responses") return "responses";
+	if (family === "openai-responses") return "openai-responses";
+	if (family === "google-gemini") return "google";
+	if (family === "google-interactions") return "google-interactions";
+	const pkg = packageName ?? "";
+	return (pkg.split("/").pop() ?? pkg).replace(/-compatible$/, "");
+}
+
+export type TargetIndex =
+	| { index: number }
+	| { ambiguous: readonly ChainTarget[] };
+
+export function resolveTargetIndex(
+	targets: readonly ChainTarget[],
+	providerID: string,
+	modelID?: string,
+): TargetIndex | undefined {
+	if (modelID !== undefined) {
+		const index = targets.findIndex(
+			(target) =>
+				target.providerID === providerID && target.modelID === modelID,
+		);
+		return index === -1 ? undefined : { index };
+	}
+	const indices: number[] = [];
+	for (const [index, target] of targets.entries()) {
+		if (target.providerID === providerID) indices.push(index);
+	}
+	if (indices.length === 0) return undefined;
+	if (indices.length === 1) return { index: indices[0] as number };
+	return {
+		ambiguous: indices.map((index) => targets[index] as ChainTarget),
+	};
+}
+
 export type StoredChain = {
 	familyKey: string;
 	label: string;
@@ -110,6 +213,17 @@ export function saveChain(
 		return;
 	}
 
+	const seen = new Set<string>();
+	for (const target of chain.targets) {
+		const key = `${target.providerID}\u0000${target.modelID}`;
+		if (seen.has(key)) {
+			throw new Error(
+				`Chain target ${target.providerID} ${target.modelID} appears more than once.`,
+			);
+		}
+		seen.add(key);
+	}
+
 	const write = db.transaction(() => {
 		db.query<unknown, [string, string, string, number]>(
 			`INSERT INTO model_chains (family_key, label, package, updated_at)
@@ -160,13 +274,13 @@ export function moveTarget(
 	familyKey: string,
 	providerID: string,
 	direction: -1 | 1,
+	modelID?: string,
 ): boolean {
 	const chain = getStoredChain(db, familyKey);
 	if (!chain) return false;
-	const index = chain.targets.findIndex(
-		(target) => target.providerID === providerID,
-	);
-	if (index === -1) return false;
+	const resolved = resolveTargetIndex(chain.targets, providerID, modelID);
+	if (!resolved || "ambiguous" in resolved) return false;
+	const index = resolved.index;
 	const destination = index + direction;
 	if (destination < 0 || destination >= chain.targets.length) return false;
 	return reorderTarget(db, familyKey, index, destination);
@@ -182,13 +296,13 @@ export function moveTargetTo(
 	familyKey: string,
 	providerID: string,
 	to: number,
+	modelID?: string,
 ): boolean {
 	const chain = getStoredChain(db, familyKey);
 	if (!chain) return false;
-	const index = chain.targets.findIndex(
-		(target) => target.providerID === providerID,
-	);
-	if (index === -1) return false;
+	const resolved = resolveTargetIndex(chain.targets, providerID, modelID);
+	if (!resolved || "ambiguous" in resolved) return false;
+	const index = resolved.index;
 	const destination = Math.max(0, Math.min(to, chain.targets.length - 1));
 	if (destination === index) return false;
 	return reorderTarget(db, familyKey, index, destination);
@@ -209,12 +323,12 @@ function reorderTarget(
 	reordered.splice(destination, 0, moved);
 
 	const write = db.transaction(() => {
-		const insert = db.query<unknown, [number, string, string]>(
+		const insert = db.query<unknown, [number, string, string, string]>(
 			`UPDATE model_chain_targets SET position = ?
-             WHERE family_key = ? AND provider_id = ?`,
+             WHERE family_key = ? AND provider_id = ? AND model_id = ?`,
 		);
 		for (const [position, target] of reordered.entries()) {
-			insert.run(position, familyKey, target.providerID);
+			insert.run(position, familyKey, target.providerID, target.modelID);
 		}
 		db.query<unknown, [number, string]>(
 			"UPDATE model_chains SET updated_at = ? WHERE family_key = ?",

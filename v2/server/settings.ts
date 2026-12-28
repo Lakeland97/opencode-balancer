@@ -49,14 +49,21 @@ function describeLimit(size: SizeOrShare, window: string): string {
 		: `${size.percent}% of ${window}`;
 }
 
+const UNKNOWN_WINDOW_MODES: readonly UnknownWindowMode[] = [
+	"auto",
+	"largest",
+	"smallest",
+	"manual",
+];
+
 /**
  * Setting writes live here, not in the RPC handlers, because the command
  * surface writes the same settings. One body means one validation message, one
  * log line and one routing-memory reset, whichever front end asked.
  */
 /**
- * Whether unknown windows borrow a published one from an identically named model
- * elsewhere, or use one manual size for all of them.
+ * How unpublished windows are resolved: dynamic consensus across providers,
+ * borrowing the largest or smallest published window, or one custom size.
  *
  * The catalogue is invalidated because the resolved window is part of a route,
  * and the panel would otherwise keep showing the old answer for its whole TTL.
@@ -65,18 +72,38 @@ export function writeUnknownWindowMode(
 	db: Database,
 	mode: string,
 ): WriteResult {
-	if (mode !== "auto" && mode !== "manual") {
+	if (!UNKNOWN_WINDOW_MODES.includes(mode as UnknownWindowMode)) {
 		return {
-			message: `"${mode}" is not a setting for unpublished windows: give "auto" (borrow smallest published) or "manual" (use one manual size).`,
+			message: `"${mode}" is not a setting for unpublished windows: give "auto" (dynamic), "largest" (borrow largest published), "smallest" (borrow smallest published) or "manual" (use one custom size).`,
 			ok: false,
 		};
 	}
-	setUnknownWindowMode(db, mode as UnknownWindowMode);
+	const accepted = mode as UnknownWindowMode;
+	setUnknownWindowMode(db, accepted);
 	invalidateCatalog();
-	if (mode === "auto") {
+	if (accepted === "auto") {
+		recordLog("config", "unpublished windows use dynamic (auto)");
+		return {
+			message:
+				"Unpublished windows use dynamic (auto): the published window most providers agree on, smallest on a tie.",
+			ok: true,
+		};
+	}
+	if (accepted === "largest") {
 		recordLog(
 			"config",
-			"unpublished windows borrow the smallest published window from an identically named model on another provider",
+			"unpublished windows borrow the largest published window",
+		);
+		return {
+			message:
+				"Unpublished windows borrow the largest published window from an identically named model on another provider.",
+			ok: true,
+		};
+	}
+	if (accepted === "smallest") {
+		recordLog(
+			"config",
+			"unpublished windows borrow the smallest published window",
 		);
 		return {
 			message:
@@ -86,23 +113,23 @@ export function writeUnknownWindowMode(
 	}
 	const tokens = readUnknownWindowTokens(db);
 	if (tokens === undefined) {
-		recordLog("config", "unpublished windows use one manual size");
+		recordLog("config", "unpublished windows use one custom size");
 		return {
 			message:
-				"Unpublished windows use one manual size; no size is stored yet.",
+				"Unpublished windows use one custom size; no size is stored yet.",
 			ok: true,
 		};
 	}
 	const size = formatTokens(tokens);
-	recordLog("config", `unpublished windows use the manual size (${size})`);
+	recordLog("config", `unpublished windows use the custom size (${size})`);
 	return {
-		message: `Unpublished windows use the manual size (${size}).`,
+		message: `Unpublished windows use the custom size (${size}).`,
 		ok: true,
 	};
 }
 
 /**
- * The one manual size applied to every unknown window: a size only, kept as
+ * The one custom size applied to every unknown window: a size only, kept as
  * typed; empty clears it and leaves unknown windows unresolved in manual mode.
  */
 export function writeUnknownWindowSize(
@@ -115,19 +142,19 @@ export function writeUnknownWindowSize(
 	invalidateCatalog();
 	const tokens = readUnknownWindowTokens(db);
 	if (tokens === undefined) {
-		recordLog("config", "the manual size for unpublished windows is unset");
+		recordLog("config", "the custom size for unpublished windows is unset");
 		return {
-			message: "The manual size for unpublished windows is unset.",
+			message: "The custom size for unpublished windows is unset.",
 			ok: true,
 		};
 	}
 	const size = formatTokens(tokens);
 	recordLog(
 		"config",
-		`the manual size for unpublished windows is ${size} tokens`,
+		`the custom size for unpublished windows is ${size} tokens`,
 	);
 	return {
-		message: `The manual size for unpublished windows is ${size} tokens.`,
+		message: `The custom size for unpublished windows is ${size} tokens.`,
 		ok: true,
 	};
 }

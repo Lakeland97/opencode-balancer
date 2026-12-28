@@ -1,10 +1,21 @@
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
-const { mergeChainGroups, mergeChainRows } = require("./chain-view.js");
+const {
+	mergeChainGroups,
+	mergeChainRows,
+	matchingTarget,
+	targetRowKey,
+	targetRowLabel,
+} = require("./chain-view.js");
 
 // Copy and readout helpers live beside this file so relative requires stay
 // inside the plugin folder.
-const { t } = require("./copy.js");
+const {
+	normalizeUnknownWindowMode,
+	t,
+	unknownWindowModeLabel,
+	unknownWindowModeOptions,
+} = require("./copy.js");
 const {
 	MAX_PERCENT,
 	bufferTokens,
@@ -13,7 +24,7 @@ const {
 	formatTokens,
 	unknownWindowTokens,
 } = require("./context.js");
-const { credentialDetail, routeMarkers } = require("./format.js");
+const { credentialDetail, routeMarkers, useAction } = require("./format.js");
 const { groupByBrand } = require("./models.js");
 const {
 	DEFAULT_REBALANCE_MS,
@@ -275,11 +286,15 @@ module.exports = plugin.defineWindow((ctx) => {
 		}));
 	}
 
-	function addableProviders(chain) {
-		return state.providers.filter(
-			(entry) =>
-				!chain.targets.some((target) => target.providerID === entry.providerID),
-		);
+	function addableProviders() {
+		const seen = new Set();
+		const providers = [];
+		for (const entry of state.providers) {
+			if (seen.has(entry.providerID)) continue;
+			seen.add(entry.providerID);
+			providers.push(entry);
+		}
+		return providers;
 	}
 
 	function currentRowContext(props) {
@@ -304,7 +319,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (!row) return undefined;
 		const serving = state.inUse.find((entry) => entry.familyKey === row.key);
 		const target = serving
-			? row.targets.find((entry) => entry.providerID === serving.providerID)
+			? matchingTarget(row.targets, serving.providerID, serving.modelID)
 			: undefined;
 		if (target && target.context > 0) return target.context;
 		return row.context > 0 ? row.context : undefined;
@@ -373,8 +388,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			state.contextMode =
 				mode.mode === "rolling" || mode.mode === "trim" ? mode.mode : "compact";
 			state.contextKeep = mode.keep || "";
-			state.unknownWindowMode =
-				unknownState && unknownState.mode === "manual" ? "manual" : "auto";
+			state.unknownWindowMode = normalizeUnknownWindowMode(unknownState?.mode);
 			state.unknownWindowSize = unknownState?.value || "";
 			state.rebalance = rebalance?.value || "";
 			state.rebalanceAuto = Boolean(rebalance?.auto);
@@ -422,10 +436,13 @@ module.exports = plugin.defineWindow((ctx) => {
 			const reply = await action();
 			state.message =
 				reply && reply.ok === true ? "" : String(reply?.message || "");
+			fire();
 			await refresh();
+			return reply;
 		} catch (error) {
 			state.message = describe(error);
 			fire();
+			return undefined;
 		}
 	}
 
@@ -527,6 +544,7 @@ module.exports = plugin.defineWindow((ctx) => {
 	}
 
 	function startAdd(key) {
+		state.message = "";
 		state.adding = key;
 		state.addProvider = "";
 		state.addModels = [];
@@ -540,14 +558,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
 	async function addTarget(chainKey, modelID) {
 		if (!modelID) return;
-		await run(() =>
+		const reply = await run(() =>
 			call("chainAdd", {
 				key: chainKey,
 				modelID,
 				providerID: state.addProvider,
 			}),
 		);
-		state.adding = "";
+		if (reply?.ok === true) {
+			state.adding = "";
+			state.message = "";
+		}
 		fire();
 	}
 
@@ -765,6 +786,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		const account = item.account;
 		const providerKey = `${entry.providerID}/${entry.alias}`;
 		const note = rowNote(entry, account);
+		const action = useAction(Boolean(account?.pending));
 
 		const nameParts = [
 			ui.text(`${entry.name} / ${entry.alias}`, {
@@ -903,7 +925,7 @@ module.exports = plugin.defineWindow((ctx) => {
 						text: t("free"),
 					}),
 					ui.button({
-						help: "serve this provider with this credential; picking a parked one clears its cooldown",
+						help: action.help,
 						key: `use-${providerKey}`,
 						onPress: () => {
 							void run(() =>
@@ -914,7 +936,7 @@ module.exports = plugin.defineWindow((ctx) => {
 							);
 						},
 						size: "small",
-						text: t("use"),
+						text: t(action.label),
 						variant: "outline",
 					}),
 				],
@@ -969,9 +991,9 @@ module.exports = plugin.defineWindow((ctx) => {
 	}
 
 	function targetRow(chain, target, index, count) {
-		const idKey = `${chain.key}:${target.providerID}`;
+		const idKey = targetRowKey(chain.key, target.providerID, target.modelID);
 		const open = state.openId === idKey;
-		const shown = open ? target.resolved : target.name || target.resolved;
+		const shown = targetRowLabel(target, open);
 		const pieces = [
 			ui.text(`${index + 1}. ${target.providerID} · ${shown}`, {
 				color: "text-base",
@@ -1052,6 +1074,7 @@ module.exports = plugin.defineWindow((ctx) => {
 						void run(() =>
 							call("chainMove", {
 								key: chain.key,
+								modelID: target.modelID,
 								providerID: target.providerID,
 								to,
 							}),
@@ -1067,6 +1090,7 @@ module.exports = plugin.defineWindow((ctx) => {
 						void run(() =>
 							call("chainRemove", {
 								key: chain.key,
+								modelID: target.modelID,
 								providerID: target.providerID,
 							}),
 						);
@@ -1090,7 +1114,7 @@ module.exports = plugin.defineWindow((ctx) => {
 					wrap: true,
 				},
 				[
-					ui.text(t("everyProviderUsed"), {
+					ui.text(t("noProviders"), {
 						color: "text-faint",
 						key: "none",
 						size: 13,
@@ -1265,7 +1289,7 @@ module.exports = plugin.defineWindow((ctx) => {
 					ui.row({ key: `add-row-${chain.key}` }, [
 						ui.button({
 							disabled: addable.length === 0,
-							help: addable.length === 0 ? t("everyProviderUsed") : undefined,
+							help: addable.length === 0 ? t("noProviders") : undefined,
 							key: `add-target-${chain.key}`,
 							onPress: () => startAdd(chain.key),
 							size: "small",
@@ -1406,6 +1430,19 @@ module.exports = plugin.defineWindow((ctx) => {
 			),
 		);
 
+		if (state.message) {
+			children.push(
+				ui.row({ key: "panel-message-row", w: "full", wrap: true }, [
+					ui.text(state.message, {
+						color: "text-strong",
+						key: "panel-message",
+						size: 13,
+						wrap: true,
+					}),
+				]),
+			);
+		}
+
 		const rebalanceRow = [
 			ui.checkbox({
 				checked: state.rebalanceAuto,
@@ -1467,7 +1504,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			),
 			ui.text(t("buffer"), {
 				color: "text-weak",
-				help: "the room kept free below the cut, so compacting never lands on the model's last token. A size in thousands — 0.5 is five hundred — or a share of the window the cut lands in, like 5%: a 10% buffer on a 200k model keeps 20k free even when the limit above asks for more. Empty keeps the built-in rule: a tenth of that window, or 20k, whichever is larger.",
+				help: "the room kept free below the cut. A size in thousands — 0.5 is five hundred, 0 keeps none — or a share of the window the cut lands in, like 5%: a 10% buffer on a 200k model keeps 20k free even when the limit above asks for more. Empty keeps the built-in rule: a tenth of that window, or 20k, whichever is larger; 0 is useful in rolling and trim modes where no summary request needs room.",
 				key: "buffer-label",
 				size: 13,
 			}),
@@ -1475,7 +1512,7 @@ module.exports = plugin.defineWindow((ctx) => {
 				"buffer-field",
 				editors.buffer,
 				"20",
-				"the room kept free below the cut, so compacting never lands on the model's last token. A size in thousands — 0.5 is five hundred — or a share of the window the cut lands in, like 5%: a 10% buffer on a 200k model keeps 20k free even when the limit above asks for more. Empty keeps the built-in rule: a tenth of that window, or 20k, whichever is larger.",
+				"the room kept free below the cut. A size in thousands — 0.5 is five hundred, 0 keeps none — or a share of the window the cut lands in, like 5%; empty restores the built-in rule, 0 sets no buffer",
 			),
 		];
 		const room = bufferTokens(bufferText);
@@ -1523,7 +1560,7 @@ module.exports = plugin.defineWindow((ctx) => {
 				[
 					ui.text(t("enforce"), {
 						color: "text-weak",
-						help: "when the buffer is enforced. `always` takes it off every cut; `when necessary` takes it only where the limit has reached what the model can hold, so a limit that already leaves room stands alone. At least that much is always kept, so a cut never lands on the model's last token.",
+						help: "when the buffer is enforced. `always` takes it off every cut; `when necessary` takes it only where the limit has reached what the model can hold, so a limit that already leaves room stands alone. A buffer of 0 keeps no room free; empty keeps the built-in tenth-of-the-window rule.",
 						key: "enforce-label",
 						size: 13,
 					}),
@@ -1626,35 +1663,33 @@ module.exports = plugin.defineWindow((ctx) => {
 		const unknownRow = [
 			ui.text(t("unknownWindowMode"), {
 				color: "text-weak",
-				help: "when a provider does not publish a context window for a model. Published or declared windows are always used as-is. Borrow smallest published uses the smallest published window from an identically named model on another provider; Use one manual size applies the token size beside it to every model whose provider publishes no window. Free spellings never borrow automatically.",
+				help: "when a provider does not publish a context window for a model. Published or declared windows are always used as-is. Dynamic (auto) uses the published window most providers agree on (smallest on a tie); a model that overflowed on a borrowed window then uses the smallest published window. Borrow largest/smallest published uses that extreme from an identically named model on another provider; Custom applies the token size beside it to every model whose provider publishes no window. Free spellings never borrow automatically.",
 				key: "unknown-window-label",
 				size: 13,
 			}),
 			ui.select({
-				help: "when a provider does not publish a context window for a model: borrow the smallest published window from an identically named model on another provider, or use one manual token size for every such model. Published windows are unaffected.",
+				help: "when a provider does not publish a context window for a model: dynamic (auto) takes the published window most providers agree on (smallest on a tie), borrow largest/smallest published takes that extreme from an identically named model on another provider, or custom uses one token size for every such model. Published windows are unaffected.",
 				key: "unknown-window-mode",
 				onChange: (event) => {
-					const mode = event.value === "manual" ? "manual" : "auto";
+					const mode = normalizeUnknownWindowMode(event.value);
 					if (mode === state.unknownWindowMode) return;
 					void run(() => call("setUnknownWindowMode", { mode }));
 				},
-				options: [
-					{ label: t("unknownWindowBorrow"), value: "auto" },
-					{ label: t("unknownWindowManual"), value: "manual" },
-				],
+				options: unknownWindowModeOptions(),
 				value: state.unknownWindowMode,
 				w: 230,
 			}),
 		];
-		// The manual size only applies in manual mode; hiding it in auto keeps it
-		// from reading as an active setting. The stored value survives the switch.
+		// The custom size only applies in custom (manual) mode; hiding it in the
+		// borrow modes keeps it from reading as an active setting. The stored value
+		// survives the switch.
 		if (state.unknownWindowMode === "manual") {
 			const unknownSizeText = editors.unknownSize.Text();
 			const unknownTokens = unknownWindowTokens(unknownSizeText);
 			unknownRow.push(
 				ui.text(t("unknownWindowSize"), {
 					color: "text-weak",
-					help: "the one token size applied to every model whose provider does not publish a window while the mode is Use one manual size: a size in thousands — 200 is two hundred thousand — or with a k or m suffix. Empty leaves those windows unresolved. Published windows are unaffected.",
+					help: "the one token size applied to every model whose provider does not publish a window while the mode is Custom: a size in thousands — 200 is two hundred thousand — or with a k or m suffix. Empty leaves those windows unresolved. Published windows are unaffected.",
 					key: "unknown-window-size-label",
 					size: 13,
 				}),
@@ -1662,7 +1697,7 @@ module.exports = plugin.defineWindow((ctx) => {
 					"unknown-window-field",
 					editors.unknownSize,
 					"200",
-					"the manual size for models whose provider does not publish a window: a token size in thousands — 200 is two hundred thousand — or with a k or m suffix; empty clears it. Shares are not accepted. Published windows are unaffected.",
+					"the custom size for models whose provider does not publish a window: a token size in thousands — 200 is two hundred thousand — or with a k or m suffix; empty clears it. Shares are not accepted. Published windows are unaffected.",
 					72,
 				),
 			);
@@ -1670,7 +1705,7 @@ module.exports = plugin.defineWindow((ctx) => {
 				unknownRow.push(
 					ui.text(formatTokens(unknownTokens), {
 						color: "text-faint",
-						help: "what the manual size works out to",
+						help: "what the custom size works out to",
 						key: "unknown-window-tokens",
 						size: 13,
 					}),
@@ -1958,13 +1993,11 @@ module.exports = plugin.defineWindow((ctx) => {
 					},
 				),
 				ui.text(
-					`unpublished window ${
-						state.unknownWindowMode === "manual"
-							? t("unknownWindowManual")
-							: t("unknownWindowBorrow")
-					}${
+					`${t("unknownWindowMode")} ${unknownWindowModeLabel(
+						state.unknownWindowMode,
+					)}${
 						state.unknownWindowMode === "manual" && state.unknownWindowSize
-							? ` (manual size ${state.unknownWindowSize})`
+							? ` (${t("unknownWindowSize")} ${state.unknownWindowSize})`
 							: ""
 					}`,
 					{
@@ -2101,6 +2134,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			changed.Version(),
 			state.clock,
 			state.lastRefreshed,
+			state.message || "",
 			props.sessionId || "",
 			props.active !== false ? 1 : 0,
 			String(props.width || 0),

@@ -36,14 +36,48 @@ export type RemoteModel = {
 	created?: number;
 };
 
-type Cached = { at: number; models: readonly RemoteModel[]; failed?: string };
+type Cached = {
+	at: number;
+	models: readonly RemoteModel[];
+	failed?: string;
+	/** Consecutive failed reads for this provider/baseURL key. */
+	failures: number;
+	/** When the next attempt is allowed; 0 when the answer was a success. */
+	nextRetry: number;
+	/** The reason the last failure line was written for, to log transitions only. */
+	loggedFailure?: { failures: number; reason: string };
+};
 
 /** Long enough that a chatty session is not one request per call, short enough to notice a new model. */
 const TTL_MS = 10 * 60_000;
 /** A provider that hangs must not hold a catalogue read open. */
 const TIMEOUT_MS = 8_000;
-/** A failed read is retried sooner than a good one, without becoming a request per poll. */
-const FAILURE_MS = 60_000;
+/**
+ * The retry ladder for a failed catalogue read, in minutes: one, two, five,
+ * ten, thirty, then the one hour cap. A provider whose `/models` refuses the
+ * key (403/404/401) or hangs is re-asked on this ladder rather than on every
+ * catalogue rebuild, so the provider is not pinged every minute for a list it
+ * will never publish; the declared models serve it meanwhile.
+ */
+const BACKOFF_MINUTES = [1, 2, 5, 10, 30, 60] as const;
+/** How many provider/baseURL keys keep failure state, so the map stays bounded. */
+const MAX_KEYS = 512;
+
+/**
+ * The wait after `failures` consecutive failed reads: 1, 2, 5, 10, 30 minutes,
+ * then 60 minutes for every later failure. Exported so the ladder is pinned by
+ * tests rather than buried in the cache.
+ */
+export function failureBackoffMs(failures: number): number {
+	const step = Number.isFinite(failures)
+		? Math.max(1, Math.floor(failures))
+		: 1;
+	const minutes =
+		BACKOFF_MINUTES[Math.min(step, BACKOFF_MINUTES.length) - 1] ??
+		BACKOFF_MINUTES[BACKOFF_MINUTES.length - 1] ??
+		60;
+	return minutes * 60_000;
+}
 /**
  * Sent with every catalogue read.
  *
@@ -56,10 +90,24 @@ const USER_AGENT =
 	"opencode-balancer/0.6 (+https://github.com/Lakeland97/opencode-balancer)";
 
 const cache = new Map<string, Cached>();
-const inFlight = new Map<string, Promise<void>>();
+const inFlight = new Map<string, Promise<string>>();
+/** Bumped by invalidate; a read started before it must not settle into cache. */
+let generation = 0;
 
 export function invalidateRemoteModels() {
 	cache.clear();
+	inFlight.clear();
+	generation += 1;
+}
+
+/**
+ * Forget every in-memory failure record. Only for tests: production state is
+ * dropped with the module on reload.
+ */
+export function resetRemoteModelsState() {
+	cache.clear();
+	inFlight.clear();
+	generation += 1;
 }
 
 function numeric(value: unknown) {
@@ -171,7 +219,14 @@ async function fetchCatalogue(
 	baseURL: string,
 ): Promise<Cached> {
 	const credential = authFor(db, providerID);
-	if (!credential) return { at: now(), failed: "no credential", models: [] };
+	if (!credential)
+		return {
+			at: now(),
+			failed: "no credential",
+			failures: 0,
+			models: [],
+			nextRetry: 0,
+		};
 
 	const url = `${baseURL.replace(/\/+$/, "")}/models`;
 	let response: Response;
@@ -189,32 +244,153 @@ async function fetchCatalogue(
 		return {
 			at: now(),
 			failed: error instanceof Error ? error.message : String(error),
+			failures: 0,
 			models: [],
+			nextRetry: 0,
 		};
 	}
 	if (!response.ok) {
-		return { at: now(), failed: `HTTP ${response.status}`, models: [] };
+		return {
+			at: now(),
+			failed: `HTTP ${response.status}`,
+			failures: 0,
+			models: [],
+			nextRetry: 0,
+		};
 	}
 	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
-		return { at: now(), failed: "unreadable body", models: [] };
+		return {
+			at: now(),
+			failed: "unreadable body",
+			failures: 0,
+			models: [],
+			nextRetry: 0,
+		};
 	}
 	const models = parseCatalogue(body);
 	return models
-		? { at: now(), models }
-		: { at: now(), failed: "not a model list", models: [] };
+		? { at: now(), failures: 0, models, nextRetry: 0 }
+		: {
+				at: now(),
+				failed: "not a model list",
+				failures: 0,
+				models: [],
+				nextRetry: 0,
+			};
 }
 
 function cacheKey(providerID: string, baseURL: string) {
 	return `${providerID}\u0000${baseURL}`;
 }
 
+/** Move a key to the end of the map, dropping the oldest entry when full. */
+function remember(key: string, value: Cached) {
+	cache.delete(key);
+	cache.set(key, value);
+	while (cache.size > MAX_KEYS) {
+		const oldest = cache.keys().next().value;
+		if (oldest === undefined) break;
+		cache.delete(oldest);
+	}
+}
+
+/**
+ * Whether a failure line is a policy transition: the reason changed, or the
+ * failure count crossed a power-of-two step (2, 4, 8, ...). Rebuilding the
+ * catalogue over and over within one backoff window never writes twice.
+ */
+function logPolicyStep(previous: Cached | undefined, next: Cached): boolean {
+	if (!next.failed) return false;
+	if (!previous?.failed) return true;
+	if (previous.failed !== next.failed) return true;
+	const before = previous.loggedFailure?.failures ?? 0;
+	const crossed = (next.failures & (next.failures - 1)) === 0;
+	return crossed && next.failures !== before;
+}
+
+/**
+ * Fold one finished read into the key's state: failures extend the backoff
+ * ladder and write a log line only on a transition; a success clears the
+ * failures and is trusted for the full success TTL.
+ */
+function settle(key: string, providerID: string, result: Cached): Cached {
+	const previous = cache.get(key);
+	const at = result.at;
+	let next: Cached;
+	if (result.failed) {
+		const failures = (previous?.failures ?? 0) + 1;
+		next = {
+			at,
+			failed: result.failed,
+			failures,
+			models: [],
+			nextRetry: at + failureBackoffMs(failures),
+		};
+		if (logPolicyStep(previous, next)) {
+			// A provider that has stopped publishing a catalogue is worth a line;
+			// the declared models still serve it. Only a transition is written,
+			// so a provider that keeps refusing is not logged on every rebuild.
+			recordLog(
+				"route",
+				`${providerID} did not publish a model list (${result.failed}); using the declared models`,
+			);
+			next.loggedFailure = { failures, reason: result.failed };
+		} else {
+			next.loggedFailure = previous?.loggedFailure;
+		}
+	} else {
+		next = { at, failures: 0, models: result.models, nextRetry: 0 };
+	}
+	remember(key, next);
+	return next;
+}
+
+/**
+ * The read a key already has running, or a new one started now. A key whose
+ * in-flight read is already running shares it rather than starting a second
+ * concurrent fetch. `before` is the id signature the caller wants compared
+ * with the settled answer (a forced refresh), or undefined to skip reporting.
+ */
+function readRemoteModels(
+	db: Database,
+	providerID: string,
+	baseURL: string,
+	before: string | undefined,
+): Promise<boolean> {
+	const key = cacheKey(providerID, baseURL);
+	const running = inFlight.get(key);
+	if (running)
+		return running.then((after) => before !== undefined && before !== after);
+	const startedAt = generation;
+	const started = fetchCatalogue(db, providerID, baseURL)
+		.then((result) => {
+			if (startedAt !== generation) return "";
+			const next = settle(key, providerID, result);
+			return next.models.map((model) => model.id).join("\n");
+		})
+		.catch(
+			() =>
+				cache
+					.get(key)
+					?.models.map((model) => model.id)
+					.join("\n") ?? "",
+		)
+		.finally(() => {
+			inFlight.delete(key);
+		});
+	inFlight.set(key, started);
+	return started.then((after) => before !== undefined && before !== after);
+}
+
 /**
  * The catalogue this provider publishes, from cache. A miss starts the read and
  * returns empty for now: a catalogue request must never be able to hold a routed
- * call or a panel render open.
+ * call or a panel render open. A failure is remembered on its backoff ladder, so
+ * a catalogue invalidation or expiry inside the window does not re-ask a
+ * provider that refused the list.
  */
 export function cachedRemoteModels(
 	db: Database,
@@ -223,30 +399,15 @@ export function cachedRemoteModels(
 ): readonly RemoteModel[] {
 	const key = cacheKey(providerID, baseURL);
 	const cached = cache.get(key);
-	const ttl = cached?.failed ? FAILURE_MS : TTL_MS;
-	if (cached && now() - cached.at < ttl) return cached.models;
-
-	if (!inFlight.has(key)) {
-		inFlight.set(
-			key,
-			fetchCatalogue(db, providerID, baseURL)
-				.then((next) => {
-					cache.set(key, next);
-					if (next.failed) {
-						// A provider that has stopped publishing a catalogue is worth a
-						// line; the declared models still serve it.
-						recordLog(
-							"route",
-							`${providerID} did not publish a model list (${next.failed}); using the declared models`,
-						);
-					}
-				})
-				.catch(() => {})
-				.finally(() => {
-					inFlight.delete(key);
-				}),
-		);
+	const at = now();
+	if (cached) {
+		if (cached.failed) {
+			if (at < cached.nextRetry) return cached.models;
+		} else if (at - cached.at < TTL_MS) {
+			return cached.models;
+		}
 	}
+	void readRemoteModels(db, providerID, baseURL, undefined);
 	return cached?.models ?? [];
 }
 
@@ -255,7 +416,9 @@ export function cachedRemoteModels(
  *
  * Used when the plugin wants the picker to be complete before it is opened, and
  * by the provider watcher so a model added on the provider's side shows up
- * without editing `opencode.json`.
+ * without editing `opencode.json`. A key whose read is already running shares
+ * that read; a key inside its failure backoff is left alone until the backoff
+ * expires, and a key with a fresh successful answer is not re-fetched.
  */
 export async function refreshRemoteModels(
 	db: Database,
@@ -268,10 +431,23 @@ export async function refreshRemoteModels(
 				.get(key)
 				?.models.map((model) => model.id)
 				.join("\n");
-			const next = await fetchCatalogue(db, source.providerID, source.baseURL);
-			cache.set(key, next);
-			const after = next.models.map((model) => model.id).join("\n");
-			return before !== after;
+			if (!inFlight.has(key)) {
+				const cached = cache.get(key);
+				const at = now();
+				if (cached) {
+					if (cached.failed) {
+						if (at < cached.nextRetry) return false;
+					} else if (at - cached.at < TTL_MS) {
+						return false;
+					}
+				}
+			}
+			return readRemoteModels(
+				db,
+				source.providerID,
+				source.baseURL,
+				before ?? "",
+			);
 		}),
 	);
 	return results.some(Boolean);

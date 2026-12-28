@@ -36,7 +36,7 @@ re-implements the integration on the V2 hook surface.
 
 | Part | Status |
 |---|---|
-| `core/` account store and schema | keeps the upstream store; the credential order it routes by is ours |
+| `core/` account store and schema | keeps the upstream store; credential order and provider-priority automatic rows are ours |
 | Credential capture | V2 `integration.list` / `connection.resolve`, synced on credential events |
 | Credential injection | `session.hook("http.request")` instead of a global `fetch` patch |
 | Rate-limit detection | `session.hook("http.response")` |
@@ -80,38 +80,64 @@ order the router walks them, and every row carries its own three switches:
 
 - `enabled` — a switched-off credential is never chosen, and its row still shows what is parked on it;
 - `free` — only models that cost nothing may be sent to it, see below;
-- a **grip** — drag it to put the row where you want it in the order, which is the order automatic rows
-  route in. Focused, the arrow keys move it one place, so the mouse is not the only way.
+- a **grip** — drag it to put the row where you want it in the credential order. That order sets the
+  automatic rows' provider priority (provider priority is authoritative, see below); a provider's
+  earliest credential decides its place, and candidate class only orders routes within one provider.
+  Focused, the arrow keys move it one place, so the mouse is not the only way.
 
 `use` tells a provider to serve with that credential: the row moves to the top of that provider's
 rows, and picking a parked row is the retry it was waiting for, so `use` clears that credential's
-cooldown. It is how you test whether a limit has lifted.
+cooldown. It is how you test whether a limit has lifted. Activating the same pending credential a
+second time cancels the pending pick: the next request follows the order again, and a cooldown
+already cleared stays cleared. Activating a different credential moves the pick.
 
 ## Model chains
 
-Each row is an ordered list of **targets**, one per provider. A row starts in **automatic** order,
-which follows the credential order: the first credential whose provider offers the model takes the
-request, and lifting a row above another provider's moves it above that provider. Editing the order —
-by adding, moving or removing a target — stores the list, and from then on the row routes exactly as
-written until you `reset` it.
+Each row is an ordered list of **targets**. Each target is a `(provider, model)` pair. A row starts in
+**automatic** order, where provider priority is authoritative: every loaded eligible provider appears
+once, in its provider-priority slot (the provider's place comes from the earliest credential in the
+panel's credential order), with its closest candidate group. Candidate class/tier only selects which
+candidate a provider contributes and its order inside that provider (exact, same-version other
+variants, lower same variant, versionless same variant, lower other variants, versionless other
+variants, base last) — it does not reorder providers across the row. A provider that lacks the
+selected version or variant, such as CommandCode without a 1214 model, still appears in its provider
+slot with its closest available candidate instead of moving to the end. A provider's other variants or
+lower/base models are not automatic fallbacks for that row; add them with a custom chain. Semantic
+versions such as `5.2` and `5.3`, `4` and `4.1`, or a semantic version and its unversioned base stay
+separate and are custom-chain-only, while build numbers such as `1017` and `1214` keep their
+build-family fallback. On a paid credential the chosen group's free spelling is still tried before its
+paid route; the free-only gate is unchanged. Editing the order — by adding, moving or removing a
+target — stores the list, and from then on the row routes exactly as written until you `reset` it.
 
 A target is any model the provider can actually route, so a chain may hold unrelated models. A chain
-names **providers**, so the same provider cannot appear twice; each provider's credentials are tried
-in the order the panel shows them.
+may repeat a provider when the models differ (`p1/m1 → p1/m2`); an exact duplicate `(provider, model)`
+in one row is rejected, while the same `(provider, model)` may be used by several rows. Each target
+routes with its own model id, published window and model-limit behavior. Each provider's credentials
+are tried in the order the panel shows them.
 
 ```sh
 /balancer chain deepseek-v4.1-flash                        # targets, in the order they are tried
 /balancer chain deepseek-v4.1-flash add commandcode deepseek-v4.1-flash
-/balancer chain deepseek-v4.1-flash up commandcode
+/balancer chain deepseek-v4.1-flash add commandcode deepseek-v4.1-flash-eco
+/balancer chain deepseek-v4.1-flash up commandcode deepseek-v4.1-flash-eco
+/balancer chain deepseek-v4.1-flash remove commandcode deepseek-v4.1-flash-eco
+/balancer chain deepseek-v4.1-flash up commandcode          # provider-only works when it appears once
 /balancer chain deepseek-v4.1-flash remove commandcode
-/balancer chain deepseek-v4.1-flash reset                  # back to the credential order
+/balancer chain deepseek-v4.1-flash reset                  # back to automatic provider-priority order
 ```
+
+`remove`, `up` and `down` take an optional trailing `<model>` after the provider: when that provider
+appears more than once in the row the model is required (or the command lists the provider's targets
+and writes nothing); when it appears once the old provider-only form still works.
 
 A credential can also be told to use **free models only** — useful when you keep no credits on it. The
 balancer then points that credential at its provider's own free spelling of the model the row matched
 (`deepseek-v4.1-flash` becomes `deepseek-v4.1-flash-free` where the provider offers one) and skips
 that credential when it has none, so the next credential in the order answers instead. A model counts
 as free when it is priced at zero or its id carries a `free` marker; unknown pricing is **not** free.
+A target a free-only credential has no free spelling for reads `unavailable` rather than advertising
+itself as ready, and a `use` pick that cannot start on its row says why in the log and falls through to
+the next target instead of reverting in silence.
 
 ```sh
 /balancer free opencode on           # every credential of opencode: free models only
@@ -123,11 +149,18 @@ target` with provider and model pickers, and a `reset` on any customised row. Wi
 arrow keys move the row one place, so reordering does not need a mouse. A target names the model it will actually be sent to —
 the `-free` spelling where the credential that would serve is set to spend nothing — and that stays on
 screen while the credential sits out a park, because what a row is set up to send does not change just
-because its key is briefly out of service. The **model's own** `limit` field sits on the row rather
-than on a target, because the limit follows the model: whichever credential answers, the conversation
-is cut at the same place. Nested rows are indented one step per level — section, category, row, target
-— so a category reads as under the section, a row as under its category, and an expanded row's targets
-as inside it rather than beside it.
+because its key is briefly out of service. A target whose state includes `in use` (including
+`in use, limited`) also shows its full resolved model ID beside the display name, such as
+`DeepSeek V4.1 Flash 1214 (deepseek-v4.1-flash-1214)`, in both Desktop and the terminal panel;
+expanding the target shows the resolved ID alone. The row's `limit` field stays on the row rather than on a
+target (the row's model limit is unchanged). Target limits prefer the target model's own limit when
+one is configured: the lookup tries the target model's package-tag row and its free spelling row
+before the plain model key, then falls back to the row's limit and the global limit. Whichever
+credential answers, the conversation is cut using the serving target's window and that lookup. A
+repeated provider's targets are identified by provider and model in the panel, and a refused
+duplicate is shown in the message banner. Nested rows are indented one step per level — section,
+category, row, target — so a category reads as under the section, a row as under its category, and an
+expanded row's targets as inside it rather than beside it.
 
 Routing is **sticky** per model row, within a session: once a target answers for a row, later requests
 for that row stay on it while it is healthy. A failure moves forward to a credential that row has not
@@ -152,11 +185,12 @@ it to the stub, and the session would see a transport failure that explains noth
 honoured everywhere it can be: this is the last resort, not the first choice.
 
 That trail is not honoured forever. Every `check every` interval (five hours by default) the balancer
-probes each credential marked `limited` with one minimal completion request against the model and
-endpoint that credential would serve. A valid completion clears its `limited` park — the reason and
-refill time go with it — and drops the trail, pin and served note of every row that credential can
-serve, so routing starts over from the head of the order and can pick the first credential that
-answered. Healthy credentials are never sent a probe. The panel line under the title is `check every`:
+starts every row over at the head of its order by forgetting the trail, pin and served note, so a
+target that stayed healthy cannot hold a row indefinitely, and probes each credential marked
+`limited` with one minimal completion request against the model and endpoint that credential would
+serve. A valid completion clears its `limited` park — the reason and refill time go with it — so the
+head of the order can serve again. Healthy credentials are never sent a probe; the due check still
+restarts routing from the head. The panel line under the title is `check every`:
 the toggle says whether the periodic check runs at all, and the field beside it says how often. The
 field takes a number and a unit — `90m`, `5h`, `1d 2h` — and an empty field keeps the built-in five
 hours; typing `0`, `never` or `off` turns the check off, and typing any interval again turns it back
@@ -194,9 +228,10 @@ claim it never made.
 
 A credential row carries one of four markers. `active` means **the balancer can send here**: it is
 switched on and not sitting out a park. `pending` means you picked it with `use` and the next
-request starts on it. `in use` means it served the most recent request. `limited` means it failed and
-has not been checked or tried since. Two keys on one provider are two rows, so both can read
-`active` — the marker is about whether that credential can serve, not about which one is next.
+request starts on it; activating `use` again on that pending credential clears the pick and returns
+the row to its normal marker. `in use` means it served the most recent request. `limited` means it
+failed and has not been checked or tried since. Two keys on one provider are two rows, so both can
+read `active` — the marker is about whether that credential can serve, not about which one is next.
 
 Inside an expanded row the same words mark the **target** the balancer would send the next request to:
 the model currently selected for that row. That mark looks forward where the credential's looks back,
@@ -262,10 +297,12 @@ road. That size is not guessed: the balancer sees the compaction request go past
 instruction the host appended, rounds it to the nearest thousand, and remembers it, so the floor follows
 the host if its prompt changes; until a compaction has been watched it stands at the figure measured from
 the host's prompt when this was written. `1%` of a small model's window therefore reserves the
-instruction's room rather than its own arithmetic. The floor only ever lifts a reserve the user made
-small — the built-in rule is already well above it — and the quarter-of-the-ceiling cap still wins on a
-window too small to keep anything free. The panel is unchanged: it shows the limit and the buffer you
-typed, and the floor only makes the compaction trigger land slightly earlier when it has to.
+instruction's room rather than its own arithmetic. Setting the buffer to `0` is the explicit opt-out:
+it keeps no room free at all, which is what `rolling` and `trim` modes want because they cut the request
+rather than sending a summary request. Any other buffer below the floor is lifted to it, and the
+quarter-of-the-ceiling cap still wins on a window too small to keep anything free. The panel is
+unchanged: it shows the limit and the buffer you typed, and the floor only makes the compaction trigger
+land slightly earlier when it has to.
 
 The **enforce** choice beside it says when that reserve is taken. `always` takes it off every cut.
 `when necessary` takes it only where the limit has reached what the model can hold — where there is no
@@ -284,8 +321,39 @@ host to summarise it, `rolling` drops the older turns on the way out and keeps o
 `context_keep` tokens, and `trim` drops only the oldest turns needed to stay at the limit — keeping
 more of the conversation than rolling when the limit has room for it. Rolling and trim never ask the
 host to compact and never change the stored history; both cut whole turns at user-message boundaries,
-so tool calls and their results stay together and the newest turn is always kept. The panel's context
-mode select switches between the three, and shows the rolling keep only while rolling is selected.
+so tool calls and their results stay together. The panel's context mode select switches between the
+three, and shows the rolling keep only while rolling is selected.
+
+Normal rolling and trim cuts happen only when a genuinely new user/agent request starts. Tool
+continuations, assistant continuations, retries, duplicates, compaction re-prepares and other
+mid-turn requests never shrink the active turn, even when the request is over the target's window
+(those requests are sent unchanged; the cut is evaluated again at the next new user prompt).
+Synthetic/control notices the host delivers as user-role text — including an output-limit
+continuation, skill, shell or system notice — are not new requests, and a matched active-message id
+whose type is unknown or missing also defers. A per-session turn guard remembers the last genuine
+user prompt across retries and compaction re-prepares; the prior kept subset is replayed when every
+kept message is still present under its raw id or derived key — top-level message ids, and id-less
+tool results keyed by the preceding assistant message id plus matching tool-call id and system
+notices keyed by a chained content digest — with leading instruction ids intact; an id-less
+user/assistant/instruction message or malformed tool/system shape still defers unchanged. The trigger
+uses OpenCode's measured prompt plus the host-style estimate of messages added after it (images are
+charged 1,500 tokens each, never the serialized wire JSON/4 estimate). A normal rolling cut keeps
+at least the configured keep floor; trim has no rolling floor and may keep less than its message
+budget at a turn boundary, because it drops only whole turns that exceed the limit. The old
+inner-turn trim is gone. If a new
+request is already over the hard window, the cut keeps the oldest whole-turn suffix that fits; when
+no boundary fits, the hook logs one `emergency (hard window)` cannot-fit line, applies the ordinary
+whole-turn cut if one exists, and otherwise leaves the request unchanged. The outgoing HTTP trim is
+compact-mode only, plus a hard-window emergency for the host's separate `compaction` request, which
+never passes through a tool continuation; a rolling/trim primary request is never wire-trimmed.
+Compact-mode wire trimming still uses the serialized estimate and media safety there is a follow-up,
+not covered by this behavior.
+
+When the stored or in-memory session rows are stale or empty, the context hook resolves the current
+request's model family from the live catalog and uses that family's published route windows, rather
+than giving up and sending the whole conversation. The published window is the conservative cap: a
+host-declared window (which may be a placeholder) is not blindly preferred; the unpublished-window
+rule below decides routes no catalogue publishes a window for.
 
 The balancer watches `session.step.ended`, whose token counts are the same per-request figure the host
 shows against the model's limit, and sums input, output, reasoning, and both cache fields. A session
@@ -297,6 +365,33 @@ bare number an earlier version left under the old names is read as the share it 
 
 There is no `compaction.buffer` any more: if you have one in your config, the balancer ignores it and
 you can delete it.
+
+### Unpublished windows
+
+Some connectors publish no context window for a model (or the host only carries its own placeholder).
+The **unpublished window** setting decides what those routes use:
+
+- `dynamic (auto)` — the default. Uses the published window the most providers agree on, with the
+  smallest value winning a tie; when no other provider publishes a matching model, the window stays
+  unknown rather than inventing a value.
+- `borrow largest published` / `borrow smallest published` — uses that extreme among the matching
+  published windows.
+- `custom` (stored as `manual`) — applies one custom token size to every unpublished window. The
+  custom size field is shown only in this mode; leaving the mode keeps the stored value for later, and
+  `/balancer unknown` accepts `custom` as an alias for `manual`.
+
+Only a provider's own **published** window is borrowing evidence, and only for the same normalized
+model on another provider: free spellings (`-free`, `:free`) never lend or borrow, declared host
+placeholders are not evidence, declared and published windows are always used as-is, and custom sizes
+apply only to unknown routes. Older per-provider `assume_windows` keys are ignored.
+
+In `dynamic (auto)`, when a route using a **borrowed** (`assumed`) window overflows, the balancer
+remembers that provider and normalized model and uses the smallest published window for that pair
+from then on; it logs it once and refreshes the cached catalog immediately. The learned fallback
+survives reloads and mode switches, and retires when the provider publishes its own paid window for
+that pair, or when `/balancer unknown default` clears learned fallbacks (refreshing the cached
+catalog immediately). Overflow recovery and compaction itself are unchanged, and non-auto modes and
+declared, published or custom windows never record a fallback.
 
 ## What counts as a failure
 
@@ -338,20 +433,23 @@ well, with its reason, so a cut-off in the conversation is always explained here
 /balancer errors                      parked credentials, refills and last attempt
 /balancer list [provider]             credentials in tried order, with markers
 /balancer settings                    limits, buffer and the cut they produce
-/balancer use <provider> <alias>      serve this provider with that credential
+/balancer use <provider> <alias>      serve this provider with that credential; repeat while pending to clear
 /balancer import                      re-read the credentials OpenCode holds
 /balancer on | off                    toggle automatic failover
 /balancer limit <value|default>       context limit as a size or a share
 /balancer buffer <value|default> [always|necessary]
 /balancer buffer <always|necessary>   when the buffer applies
+/balancer unknown auto|largest|smallest|manual|custom|<value>|default
+                                      unpublished-window rule: dynamic consensus, largest/smallest published, or one custom size
 /balancer check on [length] | off | <length> | default
-/balancer priority                    credential order with each one's switches
+/balancer priority                    credential order (sets automatic provider priority) with each one's switches
 /balancer chains                      custom rows, or automatic rows with several targets
 /balancer chain <model>               targets for a row, in the order they are tried
 /balancer chain <model> add <provider> <model>
-/balancer chain <model> remove|up|down <provider>
+/balancer chain <model> remove|up|down <provider> [model]
+                                      optional model names the target when the provider repeats
 /balancer chain <model> limit <value|default>
-/balancer chain <model> reset         hand the row back to the credential order
+/balancer chain <model> reset         hand the row back to automatic provider-priority order
 /balancer create <provider> <model>   start a custom row from one model
 /balancer log [n] | log clear         recent decisions, or clear the log
 /balancer diag                        store path, counts and settings
@@ -388,7 +486,7 @@ npx --yes bun test        # unit tests: account store, selection, failover marki
 
 OpenCode Desktop 2.6+ loads the `./gui-experimental` part automatically, giving a Balancer side
 panel with a balancing toggle, the accounts OpenCode holds, a chain editor per model, and the
-provider order. The panel is a Psychoscript plugin in `v2/gui-plugin/`: `plugin.toml` declares the
+credential order. The panel is a Psychoscript plugin in `v2/gui-plugin/`: `plugin.toml` declares the
 manifest and `init.js` is the entry, loaded from source with no build step:
 
 Open it from the command palette (**Open Balancer**), the **Balancer** pill in the titlebar, the

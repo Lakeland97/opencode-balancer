@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
-import { copy } from "../copy";
+import { copy, unknownWindowModeLabel } from "../copy";
 import {
 	getAccount,
 	getActiveAccount,
@@ -13,6 +13,7 @@ import {
 } from "../core/accounts";
 import {
 	CONTEXT_KEEP_DEFAULT,
+	clearUnknownWindowFallbacks,
 	cutFor,
 	DEFAULT_PERCENT,
 	formatTokens,
@@ -26,7 +27,7 @@ import {
 	readUnknownWindowTokens,
 } from "../core/context";
 import { credentialNote, formatAttempt, routeMarkers } from "../core/format";
-import { matchModel } from "../core/models";
+import { ambiguousModels, matchModel } from "../core/models";
 import { storePath } from "../core/path";
 import { getBalancingEnabled } from "../core/priority";
 import {
@@ -36,11 +37,11 @@ import {
 	rebalanceAfterMs,
 } from "../core/rebalance";
 import type { Account } from "../core/types";
-import { findRow, listChainRows } from "./chain-actions";
+import { findRow, listChainRows, rowTargets } from "./chain-actions";
 import { writeCheckEvery, writeCheckEveryAuto } from "./check-every";
 import { invalidateCatalog } from "./connectors";
 import { syncAccounts } from "./import-credentials";
-import { clearLog, readLog } from "./log";
+import { clearLog, readLog, recordLog } from "./log";
 import {
 	writeBalancing,
 	writeBufferEnforcement,
@@ -140,15 +141,11 @@ function settingsLines(db: Database) {
 	// while the switch is off loses a value the panel still shows; printing it
 	// again when it is exactly what is running adds nothing.
 	const storedNote = stored && stored !== effective ? `  stored ${stored}` : "";
-	const unknownModeLabel =
-		unknownMode === "manual"
-			? copy.unknownWindowManual
-			: copy.unknownWindowBorrow;
 	const unknownSizeLine =
 		unknownMode !== "manual"
 			? []
 			: [
-					`Manual size: ${
+					`Custom size: ${
 						unknownSize === undefined
 							? "unset"
 							: `${unknownSize}${
@@ -173,7 +170,7 @@ function settingsLines(db: Database) {
 					}`,
 				]
 			: []),
-		`Unpublished window: ${unknownModeLabel}`,
+		`Unpublished window: ${unknownWindowModeLabel(unknownMode)}`,
 		...unknownSizeLine,
 		`Check every: ${effective}${storedNote}`,
 		`Cut at ${formatTokens(cut) || "—"}`,
@@ -335,7 +332,7 @@ export async function runCommand({
 			"  chains                       Custom rows, or automatic rows with several targets",
 			"  log [n] | log clear          Recent decisions, or clear the log",
 			"  diag                         Store path, counts and settings",
-			"  use <provider> <alias>       Serve this provider with that credential",
+			"  use <provider> <alias>       Serve this provider with that credential; repeat while pending to clear",
 			"  import                       Re-read the credentials OpenCode holds",
 			"  on | off                     Toggle automatic failover",
 			"  limit <value|default>        Context limit as a size or a share",
@@ -343,13 +340,14 @@ export async function runCommand({
 			"  buffer <always|necessary>    Change only when the buffer applies",
 			"  mode compact|rolling|trim    Compact at the limit, roll the last kept tokens, or trim the oldest turns to the limit",
 			"  keep <value|default>         Rolling-only: tokens the rolling window keeps (default 15k)",
-			"  unknown auto|manual|<value>|default",
-			"                               When a provider does not publish a window: auto borrows the smallest published from an identical model elsewhere; manual uses one size",
+			"  unknown auto|largest|smallest|manual|custom|<value>|default",
+			"                               When a provider does not publish a window: auto borrows the published window most providers agree on (smallest on a tie); largest/smallest borrow that extreme; custom (or manual) uses one custom size; <value> sets the custom size",
 			"  check on [length] | off | <length> | default",
 			"  priority                     Credential order, with each one's switches",
 			"  chain <model>                Targets for a row, in the order they are tried",
 			"  chain <model> add <provider> <model>",
-			"  chain <model> remove|up|down <provider>",
+			"  chain <model> remove|up|down <provider> [model]",
+			"                               <model> may be omitted only when the provider appears once",
 			"  chain <model> limit <value|default>",
 			"  chain <model> reset          Hand the row back to the credential order",
 			"  create <provider> <model>    Start a custom row from one model",
@@ -486,16 +484,26 @@ export async function runCommand({
 	if (action === "unknown") {
 		if (args.length !== 1) {
 			return [
-				"Usage: /balancer unknown auto|manual|<value>|default",
-				"  auto     borrow the smallest published window from an identically named model on another provider",
-				"  manual   use one manual token size for models whose provider does not publish a window",
-				"  <value>  set that manual size (for example 200 or 200k) and use manual mode",
-				"  default  clear the manual size and return to auto",
+				"Usage: /balancer unknown auto|largest|smallest|manual|custom|<value>|default",
+				"  auto      borrow the published window most providers agree on (smallest on a tie); a model that overflowed on a borrowed window uses the smallest published window",
+				"  largest   borrow the largest published window from an identically named model on another provider",
+				"  smallest  borrow the smallest published window from an identically named model on another provider",
+				"  manual    use one custom token size for models whose provider does not publish a window (custom is an alias)",
+				"  <value>   set that custom size (for example 200 or 200k) and use custom mode",
+				"  default   clear the custom size and learned overflow fallbacks, and return to auto",
 			].join("\n");
 		}
 		const value = args[0];
-		if (value === "auto" || value === "manual") {
+		if (
+			value === "auto" ||
+			value === "largest" ||
+			value === "smallest" ||
+			value === "manual"
+		) {
 			return writeUnknownWindowMode(db, value).message;
+		}
+		if (value === "custom") {
+			return writeUnknownWindowMode(db, "manual").message;
 		}
 		if (value === "default") {
 			const messages: string[] = [];
@@ -505,18 +513,21 @@ export async function runCommand({
 			if (readUnknownWindowMode(db) !== "auto") {
 				messages.push(writeUnknownWindowMode(db, "auto").message);
 			}
+			const removed = clearUnknownWindowFallbacks(db);
+			if (removed > 0) {
+				invalidateCatalog();
+				recordLog("config", "learned unpublished-window fallbacks cleared");
+				messages.push("Cleared learned unpublished-window fallbacks.");
+			}
 			return messages.length > 0
 				? messages.join("\n")
-				: "Unpublished windows already borrow the smallest published window (auto).";
+				: "Unpublished windows already use dynamic (auto).";
 		}
-		// A bare value is the manual size; switching to manual when it was auto
-		// makes the value take effect immediately instead of being stored unseen.
+		// A bare value is the custom size; switching to manual makes the value
+		// take effect immediately instead of being stored unseen.
 		const size = writeUnknownWindowSize(db, value);
 		if (!size.ok) return size.message;
-		if (readUnknownWindowMode(db) !== "manual") {
-			return writeUnknownWindowMode(db, "manual").message;
-		}
-		return size.message;
+		return writeUnknownWindowMode(db, "manual").message;
 	}
 
 	// `check` is the visible verb; `rebalance` stays accepted so an older
@@ -576,13 +587,12 @@ export async function runCommand({
 	if (action === "use") {
 		const [providerID, alias] = args;
 		if (!providerID || !alias) return "Usage: /balancer use <provider> <alias>";
-		// A context that cannot list models still owes the pick: the authority
-		// step only works out which rows the provider can join, and the
-		// credential is served by `writeUse` either way.
-		const use = writeUse(db, { alias, providerID });
-		if (!use.ok || ctx?.model?.list === undefined) return use.message;
-		return (await writeUseWithAuthority(ctx, db, { alias, providerID }))
-			.message;
+		const input = { alias, providerID };
+		// One write path records or clears the pick; the authority step is only
+		// consulted while a pick is pending. A context that cannot list models
+		// still owes the pick.
+		if (ctx?.model?.list === undefined) return writeUse(db, input).message;
+		return (await writeUseWithAuthority(ctx, db, input)).message;
 	}
 
 	if (action === "active") {
@@ -656,7 +666,7 @@ export async function runCommand({
 			);
 			const lines = (row?.targets ?? []).map(
 				(target, index) =>
-					`  ${index + 1}. ${target.providerID}  ${
+					`  ${index + 1}. ${target.providerID} ${target.modelID}  ${
 						target.name || target.resolved
 					}  [${target.state}]`,
 			);
@@ -693,26 +703,54 @@ export async function runCommand({
 		}
 
 		if (!providerID) {
-			return `Usage: /balancer chain <model> ${verb} <provider>`;
+			return `Usage: /balancer chain <model> ${verb} <provider> [model]`;
 		}
 
-		if (verb === "remove") {
-			return (
-				await writeChainRemove(ctx, db, {
-					key: family.key,
-					providerID,
-				})
-			).message;
-		}
-
-		if (verb === "up" || verb === "down") {
-			return (
-				await writeChainMove(ctx, db, {
-					direction: verb,
-					key: family.key,
-					providerID,
-				})
-			).message;
+		if (verb === "remove" || verb === "up" || verb === "down") {
+			let modelID: string | undefined;
+			if (modelWords.length > 0) {
+				const queryText = modelWords.join(" ");
+				const targets = rowTargets(db, family).filter(
+					(target) => target.providerID === providerID,
+				);
+				const match = matchModel(
+					queryText,
+					targets.map((target) => ({
+						modelID: target.modelID,
+						name: target.modelID,
+					})),
+				);
+				const ties = ambiguousModels(match);
+				if (ties.length > 0) {
+					return `"${queryText}" matches ${ties.length} ${providerID} targets: ${ties
+						.map((tie) => tie.modelID)
+						.join(", ")}. Use the exact id.`;
+				}
+				if (!match) {
+					return `No ${providerID} chain target matches "${queryText}".`;
+				}
+				modelID = match.model.modelID;
+			}
+			const result =
+				verb === "remove"
+					? await writeChainRemove(ctx, db, {
+							key: family.key,
+							modelID,
+							providerID,
+						})
+					: await writeChainMove(ctx, db, {
+							direction: verb,
+							key: family.key,
+							modelID,
+							providerID,
+						});
+			if (!result.ok && result.message.endsWith("Name the model.")) {
+				return `${result.message.replace(
+					/Name the model\.$/,
+					"",
+				)}Name the model: /balancer chain ${family.key} ${verb} ${providerID} <model>.`;
+			}
+			return result.message;
 		}
 
 		return `Unknown chain action: ${verb}.`;

@@ -89,10 +89,58 @@ describe("fitting a conversation to a smaller window", () => {
 			4_500,
 		);
 
-		// Keeping the tool result would open the conversation with a result whose
-		// call is gone, and the provider rejects that outright. The whole turn
-		// goes instead, which here is the newest one, so nothing can be cut.
-		expect(fitted).toBeUndefined();
+		// The single turn cannot lose its head; the oldest complete steps go
+		// instead. The tool call and its result are dropped together, and the
+		// user question at the head stays as the anchor of what remains.
+		expect(fitted?.dropped).toBe(3);
+		const kept = fitted?.messages as { content: string; role: string }[];
+		expect(kept.map((message) => message.role)).toEqual(["user", "assistant"]);
+		expect(kept[0]?.content).toBe(big("one"));
+		expect(kept[1]?.content).toBe(big("answer"));
+		expect(JSON.stringify(kept)).not.toContain("call-1");
+		expect(JSON.stringify(kept)).not.toContain("tool_result");
+	});
+
+	test("drops the oldest tool exchanges inside a long agentic turn, pairing calls and results", () => {
+		const call = (id: string) => ({
+			content: [{ id, input: {}, name: "read", type: "tool_use" }],
+			role: "assistant",
+		});
+		const result = (id: string, label: string) => ({
+			content: [
+				{
+					content: big(label),
+					tool_use_id: id,
+					type: "tool_result",
+				},
+			],
+			role: "user",
+		});
+		const conversation = body(
+			said("investigate the bug"),
+			call("old-call"),
+			result("old-call", "old-result"),
+			call("new-call"),
+			result("new-call", "new-result"),
+		);
+
+		// Room for the question and the newest exchange, not for both.
+		const fitted = trimOldestTurns(conversation, 2_500);
+
+		expect(fitted?.dropped).toBe(2);
+		const kept = fitted?.messages as Record<string, unknown>[];
+		expect(kept[0]).toEqual(said("investigate the bug"));
+		expect(JSON.stringify(kept)).not.toContain("old-call");
+		expect(JSON.stringify(kept)).not.toContain("old-result");
+		expect(JSON.stringify(kept)).toContain("new-call");
+		expect(JSON.stringify(kept)).toContain("new-result");
+		// Both halves of the surviving exchange are still present.
+		const calls = kept.filter((message) =>
+			JSON.stringify(message).includes("new-call"),
+		);
+		expect(calls.length).toBeGreaterThanOrEqual(1);
+		expect(kept).toHaveLength(3);
+		expect(kept[0]?.role).toBe("user");
 	});
 
 	test("a body with no conversation is not trimmed", () => {

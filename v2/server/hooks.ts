@@ -8,8 +8,11 @@ import {
 } from "../core/accounts";
 import {
 	formatTokens,
+	readContextMode,
+	readUnknownWindowMode,
 	requestBudget,
 	writeCompactPromptTokens,
+	writeUnknownWindowFallback,
 } from "../core/context";
 import { appendEvent } from "../core/events";
 import { trimOldestTurns } from "../core/fit";
@@ -21,12 +24,15 @@ import { applyAuthToHeaders } from "./apply-auth";
 import {
 	BALANCER_BASE_URL,
 	BALANCER_PROVIDER_ID,
+	type ContextSource,
+	invalidateCatalog,
+	isFreeID,
 	loadCatalog,
 	type ModelFamily,
 	resolveChain,
 } from "./connectors";
 import { recordLog } from "./log";
-import { noteModelUnavailable } from "./model-availability";
+import { modelUnavailable, noteModelUnavailable } from "./model-availability";
 import { type ScanResult, scanLimitedCredentials } from "./probe";
 import { promptTokensFrom, summaryPromptTokensFrom } from "./prompt-size";
 import { internetReachable } from "./reachability";
@@ -44,6 +50,7 @@ import {
 } from "./request-state";
 import {
 	clearCheckSince,
+	forgetAllServed,
 	forgetServed,
 	forgetSessionTokens,
 	nextCheckDue,
@@ -66,10 +73,12 @@ import {
 	chooseRouteForRequest,
 	describeUnroutable,
 	hasAlternativeRoute,
+	pinnedTargetsFor,
 	rewriteModel,
+	targetTriedKey,
 } from "./routing";
 import { hasAlternativeAccount, selectHealthyAccount } from "./selection";
-import { takeUsePin, usePinFor } from "./use-pin";
+import { clearUsePinConsumed, consumeUsePin, usePinFor } from "./use-pin";
 import { mapVariant, rewriteVariant } from "./variants";
 
 /**
@@ -80,6 +89,12 @@ export type SessionTarget = {
 	familyKey: string;
 	providerID: string;
 	context?: number;
+	/** Whether the route that served the row was its provider's free spelling. */
+	free?: boolean;
+	/** The target model id: configured, or the resolved free spelling when swapped. */
+	modelID?: string;
+	/** The target's wire format package. */
+	package?: string;
 };
 
 type Tracked = {
@@ -91,6 +106,8 @@ type Tracked = {
 	/** The connector's own id for the model, once a free variant has been swapped in. */
 	modelID?: string;
 	context?: number;
+	/** Where the window the route used came from. */
+	contextSource?: ContextSource;
 };
 
 // The response hook receives the same Request instance the request hook saw.
@@ -283,6 +300,49 @@ export function ontoTarget(input: {
 	return `${target}${path}${current.search}`;
 }
 
+/**
+ * Which wire trim, if any, a routed request gets before it is sent.
+ *
+ * The `context` hook is the sole normal owner of rolling and trim cuts. In
+ * those modes a primary request — new prompt, tool continuation, assistant
+ * continuation or retry — is never wire-trimmed, even over the target window;
+ * the only rolling/trim wire path is the host's separate `compaction` request,
+ * which never passes through the context hook and is held to the hard window.
+ * Compact mode keeps its existing threshold trim for every kind.
+ */
+export function wireTrimFor(input: {
+	db: Database;
+	familyKey: string;
+	kind: string;
+	route: ChosenRoute;
+	sessionID: string;
+}): { budget: number; reason: "threshold" | "window" } | undefined {
+	const window =
+		typeof input.route.context === "number" &&
+		Number.isFinite(input.route.context) &&
+		input.route.context > 0
+			? input.route.context
+			: undefined;
+	if (window === undefined) return undefined;
+	const mode = readContextMode(input.db);
+	if (mode === "compact") {
+		return {
+			budget: requestBudget(
+				input.db,
+				input.familyKey,
+				window,
+				input.route.modelID,
+				input.route.package,
+			),
+			reason: "threshold",
+		};
+	}
+	if ((mode === "rolling" || mode === "trim") && input.kind === "compaction") {
+		return { budget: window, reason: "window" };
+	}
+	return undefined;
+}
+
 async function prepareRoutedRequest(input: {
 	db: Database;
 	family: ModelFamily;
@@ -291,8 +351,10 @@ async function prepareRoutedRequest(input: {
 	/** The base the request is currently addressed to, when it is not the stub. */
 	replaceBase?: string;
 	variant: string | undefined;
+	/** The one wire trim this mode/kind allows, from `wireTrimFor`. */
+	trim?: { budget: number; reason: "threshold" | "window" };
 }): Promise<Request> {
-	const { db, family, pristine, replaceBase, route, variant } = input;
+	const { family, pristine, replaceBase, route, variant, trim } = input;
 	let request = pristine;
 	// Whatever the request names — the stub, the target it was last sent to, or
 	// another connector the host had already bound this session to — the only
@@ -314,22 +376,26 @@ async function prepareRoutedRequest(input: {
 			mapVariant(variant, family.variants ?? []),
 			mapVariant(variant, route.variants ?? []),
 		);
-		// A conversation that has outgrown this target is cut at a turn boundary
-		// rather than sent to be refused. The budget is the cut the balancer
-		// compacts at, so the room the provider needs for its answer — and the
-		// summary request its own prompt — is already taken off the window.
-		const window =
-			typeof route.context === "number" && route.context > 0
-				? route.context
-				: undefined;
-		if (window === undefined) return;
-		const fitted = trimOldestTurns(body, requestBudget(db, family.key, window));
+		// Compact mode trims at its threshold, and a rolling/trim compaction
+		// request (which never passes through the context hook) is held to the
+		// hard window. A rolling/trim primary is never trimmed here: the context
+		// hook owns that cut, and a same-turn continuation replays the cut it
+		// recorded while an uncut continuation still defers unchanged.
+		if (!trim) return;
+		const fitted = trimOldestTurns(body, trim.budget);
 		if (!fitted) return;
 		body.messages = fitted.messages;
-		recordLog(
-			"compact",
-			`${family.key}: dropped ${fitted.dropped} older messages to fit ${route.providerID}/${route.modelID} (${formatTokens(window)} window)`,
-		);
+		if (trim.reason === "window") {
+			recordLog(
+				"compact",
+				`${family.key}: emergency dropped ${fitted.dropped} older messages to fit ${route.providerID}/${route.modelID} (${formatTokens(trim.budget)} window)`,
+			);
+		} else {
+			recordLog(
+				"compact",
+				`${family.key}: dropped ${fitted.dropped} older messages to fit ${route.providerID}/${route.modelID} (${formatTokens(trim.budget)} window)`,
+			);
+		}
 	});
 	const headers = new Headers(request.headers);
 	applyAuthToHeaders(headers, route.account.auth);
@@ -348,6 +414,32 @@ async function prepareRoutedRequest(input: {
  * Every byte the session receives still comes from a real provider. Nothing is
  * synthesised.
  */
+/**
+ * The measured conversation size routing uses to skip a target whose window
+ * cannot hold it; rolling and trim return undefined.
+ *
+ * Rolling and trim skip the measured size filter: the context hook owns their
+ * cut (new-request-only, with the rolling keep floor or trim's turn-boundary
+ * cut), and `prepareRoutedRequest` no longer cuts a rolling/trim primary on its
+ * way out. Only `compact` mode needs the measured size as a routing constraint,
+ * because the host has not shortened that conversation yet.
+ */
+function routeMinContext(db: Database, sessionID: string): number | undefined {
+	if (readContextMode(db) !== "compact") return undefined;
+	return sessionTokens(db, sessionID);
+}
+
+/** The trail key for one target on one credential; legacy rows without a model id use the account key. */
+function triedKeyFor(
+	providerID: string,
+	modelID: string | undefined,
+	alias: string,
+) {
+	return modelID
+		? targetTriedKey(providerID, modelID, alias)
+		: accountKey(providerID, alias);
+}
+
 async function failoverResponse(input: {
 	agent: string;
 	db: Database;
@@ -362,7 +454,7 @@ async function failoverResponse(input: {
 	const { agent, db, family, kind, original, pending, sessionID, reported } =
 		input;
 	if (!getBalancingEnabled(db)) return undefined;
-	const minContext = sessionTokens(db, sessionID);
+	const minContext = routeMinContext(db, sessionID);
 
 	// A walk that ends with nothing to show must leave the row where it was: the
 	// session is about to be told about the original refusal, and a title call or
@@ -460,6 +552,7 @@ async function failoverResponse(input: {
 				alias: route.account.alias,
 				at: now(),
 				context: route.context,
+				contextSource: route.contextSource,
 				familyKey: family.key,
 				modelID: route.modelID,
 				providerID: route.providerID,
@@ -476,6 +569,13 @@ async function failoverResponse(input: {
 					pristine: template(),
 					replaceBase: base,
 					route,
+					trim: wireTrimFor({
+						db,
+						familyKey: family.key,
+						kind,
+						route,
+						sessionID,
+					}),
 					variant: pending.variant,
 				});
 			} catch {
@@ -510,7 +610,9 @@ async function failoverResponse(input: {
 					);
 					return abandon();
 				}
-				pending.tried.add(accountKey(route.providerID, route.account.alias));
+				pending.tried.add(
+					triedKeyFor(route.providerID, route.modelID, route.account.alias),
+				);
 				// A walk that skips a host must say so durably: the session only
 				// sees the last refusal, and a healthy credential that could not
 				// be reached looks exactly like one that was never offered.
@@ -532,7 +634,24 @@ async function failoverResponse(input: {
 			}
 
 			byRequest.set(request, tracked);
-			if (response.ok) return response;
+			if (response.ok) {
+				// The winning route is the row's new sticky pin and the target the
+				// conversation is now measured against; side calls leave both alone.
+				if (!pending.side) {
+					track(sessionID, tracked, family.key);
+					if (!AUXILIARY_KINDS.has(String(kind))) {
+						recordTarget(db, sessionID, {
+							context: route.context,
+							familyKey: family.key,
+							...(route.free === true ? { free: true } : {}),
+							modelID: route.modelID,
+							package: route.package,
+							providerID: route.providerID,
+						});
+					}
+				}
+				return response;
+			}
 
 			const refusal = `HTTP ${response.status}${
 				response.statusText ? ` ${response.statusText}` : ""
@@ -544,7 +663,9 @@ async function failoverResponse(input: {
 				return response;
 			}
 
-			pending.tried.add(accountKey(route.providerID, route.account.alias));
+			pending.tried.add(
+				triedKeyFor(route.providerID, route.modelID, route.account.alias),
+			);
 			// Read the refusal before deciding how long to sit out: these
 			// endpoints name their reset in the body, and a park that only
 			// reads the header sits out a minute of a six-day exhaustion and
@@ -828,13 +949,19 @@ function recordTarget(db: Database, sessionID: string, target: SessionTarget) {
 		rows = new Map();
 		targetsBySession.set(sessionID, rows);
 	}
-	rows.set(target.familyKey, { at: now(), target });
+	rows.set(`${target.familyKey}\u0000${target.modelID ?? ""}`, {
+		at: now(),
+		target,
+	});
 	// Written through to the store: a reload would otherwise leave the
 	// compaction watcher with no row to measure, and a conversation nothing
 	// measures is a conversation nothing compacts.
 	noteSessionRow(db, sessionID, {
 		context: target.context,
 		familyKey: target.familyKey,
+		...(target.free === true ? { free: true } : {}),
+		modelID: target.modelID,
+		package: target.package,
 		providerID: target.providerID,
 	});
 }
@@ -844,22 +971,6 @@ function recordTarget(db: Database, sessionID: string, target: SessionTarget) {
 // deliberately clears before a retry: erasing that history would make every
 // failover read as a fresh first choice.
 const announced = new Map<string, { alias: string; providerID: string }>();
-
-/**
- * Drop the routing memory of every row a recovered credential can serve, so
- * the next route starts from the head of the order and can pick it first.
- */
-function resetRoutesForFamilies(db: Database, familyKeys: Iterable<string>) {
-	for (const key of familyKeys) {
-		trailsByRow.delete(key);
-		pinnedByRow.delete(key);
-		announced.delete(key);
-		// The served note is written through to the store; leaving it would steer
-		// the next route back to the target the row used before the credential
-		// recovered.
-		forgetServed(db, key);
-	}
-}
 
 let scanInFlight: Promise<ScanResult> | undefined;
 
@@ -872,11 +983,13 @@ let scanInFlight: Promise<ScanResult> | undefined;
  * seeds the clock and does not probe; later requests wait for a full interval.
  * While the interval is off (`0`) nothing is probed.
  *
- * The scanner does the network work: every credential still marked limited gets
- * one tiny completion request. A valid answer clears its park and drops the
- * trail and pin of every row it can serve, so this request routes from the
- * first responder. A failure leaves the row parked and the current target in
- * place. Concurrent requests share one scan.
+ * Every due check also starts every row over at the head of its order. A row
+ * whose last answer is healthy otherwise renews its sticky note on every
+ * request forever and never leaves that target until it fails; restarting lets
+ * the check actually give another healthy credential a chance, and a recovered
+ * parked one is already first once its probe clears it. The scanner does the
+ * network work: every credential still marked limited gets one tiny completion
+ * request. A failure leaves the row parked. Concurrent requests share one scan.
  */
 export async function checkLimitedIfDue(input: {
 	ctx: Context;
@@ -918,14 +1031,20 @@ export async function checkLimitedIfDue(input: {
 					skipped: 0,
 				};
 			}
-			resetRoutesForFamilies(db, result.families);
+			// Every due check restarts every row from the head, not only rows a
+			// recovered credential happened to serve: healthy targets are never
+			// probed, but the row must still get another chance to move off the
+			// target it was stuck on. The check clock is written separately so
+			// this reset does not clear it.
+			forgetRoutingMemory();
+			forgetAllServed(db);
 			writeCheckSince(db, now());
-			if (result.probed > 0) {
-				recordLog(
-					"route",
-					`checked ${result.probed} limited credential${result.probed === 1 ? "" : "s"} after ${formatDuration(window)}; cleared ${result.cleared.length}`,
-				);
-			}
+			recordLog(
+				"route",
+				result.probed > 0
+					? `checked ${result.probed} limited credential${result.probed === 1 ? "" : "s"} after ${formatDuration(window)}; cleared ${result.cleared.length}; restarting routing from the head`
+					: `check every ${formatDuration(window)}: no limited credentials to probe; restarting routing from the head`,
+			);
 			return result;
 		})().finally(() => {
 			scanInFlight = undefined;
@@ -959,7 +1078,12 @@ export function forgetRoutingMemory(db?: Database) {
 	// A changed order starts the check clock again; leaving the old start would
 	// make a check run immediately because a previous chain's interval happened
 	// to be nearly over.
-	if (db) clearCheckSince(db);
+	if (db) {
+		clearCheckSince(db);
+		// The pick's consumption belongs to the order that just stopped existing:
+		// a reset starts every session's handover afresh, keeping the pin itself.
+		clearUsePinConsumed(db);
+	}
 	for (const key of [...bySession.keys()]) {
 		if (isRoutedSlot(key)) bySession.delete(key);
 	}
@@ -1220,9 +1344,11 @@ function chooseStickyRoute(input: {
 }): { parkedFallback: boolean; route: ChosenRoute } | undefined {
 	const { db, family, sessionID } = input;
 	// A conversation that already fills more than a target's window cannot be
-	// handed to it: the provider would reject the whole request, which reads as
+	// handed to it whole: the provider would reject the request, which reads as
 	// a failure of the account when it is really the row's own target choice.
-	const minContext = sessionTokens(db, sessionID);
+	// In rolling and trim modes the request is cut before it is sent, so the
+	// pre-cut size is not a reason to skip the target; see routeMinContext.
+	const minContext = routeMinContext(db, sessionID);
 	// The periodic check ran before this route was chosen; a credential it
 	// cleared has already had its row's trail and pin dropped by the hook.
 	// A pick made with `use` heads the row it names: it is the trail's start,
@@ -1242,21 +1368,24 @@ function chooseStickyRoute(input: {
 	// A row the user has picked a head for skips both: the pick is the point.
 	const noted = picked ? undefined : servedFor(db, family.key);
 	const remembered:
-		| { providerID: string; alias: string; at: number }
+		| { modelID?: string; providerID: string; alias: string; at: number }
 		| undefined = picked
 		? undefined
 		: (pinnedByRow.get(family.key) ??
 			(noted?.alias
-				? { alias: noted.alias, at: noted.at, providerID: noted.providerID }
+				? {
+						alias: noted.alias,
+						at: noted.at,
+						modelID: noted.modelID,
+						providerID: noted.providerID,
+					}
 				: undefined));
 	const pinned =
 		remembered && fresh(remembered)
 			? {
 					...family,
 					stored: true,
-					targets: resolveChain(db, family).filter(
-						(route) => route.providerID === remembered.providerID,
-					),
+					targets: pinnedTargetsFor(resolveChain(db, family), remembered),
 				}
 			: undefined;
 
@@ -1294,14 +1423,83 @@ function chooseStickyRoute(input: {
  * A row that does not name the picked provider is another row's request and
  * leaves the pin untouched for the row it belongs to. Side calls never come
  * here.
+ *
+ * When the picked target could not start, the log names the reason it was
+ * skipped and where the request went instead. Dropping the pin in silence is
+ * what made `use` look like it flickered back to the previous provider for no
+ * reason — especially for a free-only credential whose target had no free
+ * spelling to swap in.
  */
-function consumePick(db: Database, family: ModelFamily) {
+function pickBlockedReason(input: {
+	db: Database;
+	family: ModelFamily;
+	pin: { alias: string; providerID: string };
+	sessionID?: string;
+}): string {
+	const { db, family, pin, sessionID } = input;
+	const target = family.targets.find(
+		(route) => route.providerID === pin.providerID,
+	);
+	if (!target) return "this row does not hold that provider";
+	if (target.available === false) return "the provider no longer offers it";
+	if (modelUnavailable(db, target.providerID, target.modelID)) {
+		return "the provider refused this model";
+	}
+	const account = getAccount(db, pin.providerID, pin.alias);
+	if (!account) return "the credential is gone";
+	if (account.disabled) return "the credential is switched off";
+	if (account.freeOnly && target.free === false && !target.freeVariant) {
+		return "the credential is free models only and this model has no free spelling";
+	}
+	if (account.rateLimitedUntil != null) return "the credential is parked";
+	if (sessionID) {
+		const tokens = routeMinContext(db, sessionID);
+		const context =
+			account.freeOnly && target.free === false && target.freeVariant
+				? target.freeVariant.context
+				: target.context;
+		if (
+			tokens !== undefined &&
+			tokens > 0 &&
+			typeof context === "number" &&
+			context > 0 &&
+			context < tokens
+		) {
+			return `the conversation (${formatTokens(tokens)}) is larger than its window (${formatTokens(context)})`;
+		}
+	}
+	return "the target cannot serve this request";
+}
+
+/** Whether this row names the provider the user's pick is aimed at. */
+function familyHoldsPin(db: Database, family: ModelFamily): boolean {
+	const pin = usePinFor(db);
+	return (
+		pin !== undefined &&
+		family.targets.some((target) => target.providerID === pin.providerID)
+	);
+}
+
+function notePickBlocked(
+	db: Database,
+	family: ModelFamily,
+	picked: ChosenRoute | undefined,
+	sessionID?: string,
+) {
 	const pin = usePinFor(db);
 	if (!pin) return;
 	if (!family.targets.some((target) => target.providerID === pin.providerID)) {
 		return;
 	}
-	takeUsePin(db);
+	if (picked?.providerID === pin.providerID) return;
+	const reason = pickBlockedReason({ db, family, pin, sessionID });
+	const fallback = picked
+		? `using ${picked.providerID}/${picked.account.alias}`
+		: "no healthy target could serve it";
+	recordLog(
+		"route",
+		`${family.key}: pick ${pin.providerID}/${pin.alias} could not start — ${reason}; ${fallback}`,
+	);
 }
 
 /**
@@ -1325,16 +1523,25 @@ export function balancerTargetsFor(
 				(recorded) => now() - recorded.at <= STALE_AFTER_MS,
 			)
 		: [];
-	const known = new Set(live.map((recorded) => recorded.target.familyKey));
+	const keyOf = (familyKey: string, modelID?: string) =>
+		`${familyKey}\u0000${modelID ?? ""}`;
+	const known = new Set(
+		live.map((recorded) =>
+			keyOf(recorded.target.familyKey, recorded.target.modelID),
+		),
+	);
 	// The store is the record across a reload, so rows this run has not seen
 	// are still this session's own conversation.
 	for (const row of sessionRows(db, sessionID, now(), STALE_AFTER_MS)) {
-		if (known.has(row.familyKey)) continue;
+		if (known.has(keyOf(row.familyKey, row.modelID))) continue;
 		live.push({
 			at: row.at ?? now(),
 			target: {
 				context: row.context,
 				familyKey: row.familyKey,
+				...(row.free === true ? { free: true } : {}),
+				...(row.modelID !== undefined ? { modelID: row.modelID } : {}),
+				...(row.package !== undefined ? { package: row.package } : {}),
 				providerID: row.providerID,
 			},
 		});
@@ -1419,6 +1626,7 @@ function servedOn(
 			alias: route.account.alias,
 			at: now(),
 			context: route.context,
+			contextSource: route.contextSource,
 			familyKey: family.key,
 			modelID: route.modelID,
 			providerID: route.providerID,
@@ -1432,6 +1640,9 @@ function servedOn(
 		recordTarget(db, event.sessionID, {
 			context: route.context,
 			familyKey: family.key,
+			...(route.free === true ? { free: true } : {}),
+			modelID: route.modelID,
+			package: route.package,
 			providerID: route.providerID,
 		});
 	}
@@ -1465,13 +1676,12 @@ export async function registerHooks({
 					family,
 					sessionID: event.sessionID,
 				});
-		// The pick is settled after selection, so the first attempt can start on
-		// it while the failover retries that follow a refusal walk the row's own
-		// order from its true head. A row that names the picked provider settles
-		// it whether the request started there or walked past it because the
-		// target was unavailable or could not hold the conversation; a pick for
-		// another row is left untouched for that row. A side call never spends it.
-		if (!side) consumePick(db, family);
+		// The pick stays in place while this session routes — it is consumed per
+		// session, below, after the route that will actually be sent is chosen, so
+		// the first attempt starts on it while the failover retries that follow a
+		// refusal walk the row's own order from its true head. A pick for another
+		// row is left untouched for that row. A side call never spends it.
+		if (!side) notePickBlocked(db, family, chosen?.route, event.sessionID);
 		if (!chosen) {
 			// Nothing in the row is healthy. Leaving the call pointed at the stub
 			// is not a quiet failure: `balancer.invalid` does not resolve, so the
@@ -1483,7 +1693,12 @@ export async function registerHooks({
 			const lastChance = side ? undefined : chooseRouteAtAnyCost(db, family);
 			if (!lastChance) {
 				// Every credential is switched off by hand: there is nowhere to
-				// send this. Say what is wrong in the conversation itself.
+				// send this. Say what is wrong in the conversation itself. The
+				// request still happened on a row naming the pick, so this session
+				// has consumed it (nothing left to start on).
+				if (!side && familyHoldsPin(db, family)) {
+					consumeUsePin(db, event.sessionID, "");
+				}
 				if (!side) await announceUnroutable(ctx, db, event.sessionID, family);
 				return;
 			}
@@ -1498,7 +1713,16 @@ export async function registerHooks({
 				"route",
 				`${family.key}: nothing healthy; sending to ${lastChance.providerID}/${lastChance.account.alias} anyway`,
 			);
-			if (!side) servedOn(db, event, family, lastChance);
+			if (!side) {
+				servedOn(db, event, family, lastChance);
+				if (familyHoldsPin(db, family)) {
+					consumeUsePin(
+						db,
+						event.sessionID,
+						`${lastChance.providerID}/${lastChance.account.alias}`,
+					);
+				}
+			}
 			return;
 		}
 		const route = chosen.route;
@@ -1509,7 +1733,16 @@ export async function registerHooks({
 		applyAuthToHeaders(headers, route.account.auth);
 		event.headers = Object.fromEntries(headers);
 
-		if (!side) servedOn(db, event, family, route);
+		if (!side) {
+			servedOn(db, event, family, route);
+			if (familyHoldsPin(db, family)) {
+				consumeUsePin(
+					db,
+					event.sessionID,
+					`${route.providerID}/${route.account.alias}`,
+				);
+			}
+		}
 	});
 
 	await ctx.session.hook("http.request", async (event) => {
@@ -1556,15 +1789,19 @@ export async function registerHooks({
 			// retries the request itself, and choosing a new credential for each
 			// retry is what mixed two providers' errors into one attempt.
 			let route = boundRoute(event.sessionID, family.key, kind);
+			const minContext = routeMinContext(db, event.sessionID);
 			if (
 				route &&
+				minContext !== undefined &&
 				typeof route.context === "number" &&
 				route.context > 0 &&
-				route.context < (sessionTokens(db, event.sessionID) ?? 0)
+				route.context < minContext
 			) {
 				// The model request chose before the prompt could be measured, and
 				// this target cannot hold what is about to be sent to it. Sending it
 				// anyway is the hard overflow the provider reports as its own fault.
+				// Rolling and trim own their cut in the context hook, so their route
+				// is kept; only compact mode needs this second size check.
 				clearBoundRoutes(event.sessionID, family.key);
 				route = undefined;
 			}
@@ -1607,6 +1844,13 @@ export async function registerHooks({
 					method: pristine.method,
 				}),
 				route,
+				trim: wireTrimFor({
+					db,
+					familyKey: family.key,
+					kind,
+					route,
+					sessionID: event.sessionID,
+				}),
 				variant,
 			});
 
@@ -1638,6 +1882,7 @@ export async function registerHooks({
 				alias: route.account.alias,
 				at: now(),
 				context: route.context,
+				contextSource: route.contextSource,
 				familyKey: family.key,
 				modelID: route.modelID,
 				providerID: route.providerID,
@@ -1651,7 +1896,9 @@ export async function registerHooks({
 				family.key,
 				kind,
 				pristine,
-				new Set([accountKey(route.providerID, route.account.alias)]),
+				new Set([
+					triedKeyFor(route.providerID, route.modelID, route.account.alias),
+				]),
 				{ base: attemptBase(pristine.url, route), side, variant },
 			);
 			// A side call keeps its failure on its own request, so the response
@@ -1670,6 +1917,9 @@ export async function registerHooks({
 					recordTarget(db, event.sessionID, {
 						context: route.context,
 						familyKey: family.key,
+						...(route.free === true ? { free: true } : {}),
+						modelID: route.modelID,
+						package: route.package,
 						providerID: route.providerID,
 					});
 				}
@@ -1905,6 +2155,25 @@ export async function registerHooks({
 		// alternative is handing the raw overflow text to the session, which reads
 		// as a provider failure and stops the turn.
 		if (isOverflowFailure({ error: event.error, status })) {
+			if (
+				readUnknownWindowMode(db) === "auto" &&
+				tracked.contextSource === "assumed" &&
+				!isFreeID(refusedModel)
+			) {
+				const learned = writeUnknownWindowFallback(
+					db,
+					tracked.providerID,
+					refusedModel,
+				);
+				invalidateCatalog();
+				clearBoundRoutes(event.sessionID, rowKey);
+				if (learned) {
+					recordLog(
+						"route",
+						`${tracked.providerID}/${refusedModel} overflowed with a borrowed window; unpublished windows for this model now use the smallest published window`,
+					);
+				}
+			}
 			if (overflowCompacted.has(event.sessionID)) {
 				// Compacting did not shrink it enough. Retrying forever would spin,
 				// so the failure is handed over with the reason written down.
@@ -1999,7 +2268,9 @@ export async function registerHooks({
 		// Credentials this row has tried are always recorded, so a retry walks on
 		// instead of re-picking the target that just failed — for a timeout that
 		// is the whole of the response, since the account is left alone.
-		triedFor(rowKey).add(accountKey(tracked.providerID, tracked.alias));
+		triedFor(rowKey).add(
+			triedKeyFor(tracked.providerID, tracked.modelID, tracked.alias),
+		);
 
 		if (!getBalancingEnabled(db)) {
 			recordLog(
@@ -2027,7 +2298,7 @@ export async function registerHooks({
 						hasAlternativeRoute(
 							db,
 							family,
-							accountKey(tracked.providerID, tracked.alias),
+							triedKeyFor(tracked.providerID, tracked.modelID, tracked.alias),
 						),
 				)
 			: hasAlternativeAccount(db, tracked.providerID, tracked.alias);

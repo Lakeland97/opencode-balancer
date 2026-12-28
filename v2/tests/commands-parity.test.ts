@@ -9,12 +9,20 @@ import {
 	readContextMode,
 	readLimit,
 	readModelLimit,
+	readUnknownWindowFallback,
+	readUnknownWindowMode,
+	readUnknownWindowSize,
+	writeUnknownWindowFallback,
 } from "../core/context";
 import { getRebalanceAuto } from "../core/rebalance";
 import { migrate } from "../core/schema";
 import { runCommand } from "../server/commands";
-import { invalidateCatalog } from "../server/connectors";
+import { invalidateCatalog, loadCatalog } from "../server/connectors";
 import { clearLog, readLog, recordLog } from "../server/log";
+import {
+	invalidateRemoteModels,
+	refreshRemoteModels,
+} from "../server/remote-models";
 import { markRateLimited } from "../server/request-state";
 import { noteServed, resetRouteMemory } from "../server/route-memory";
 import {
@@ -24,6 +32,7 @@ import {
 	writeRebalance,
 	writeRebalanceAuto,
 } from "../server/settings";
+import { usePinFor } from "../server/use-pin";
 
 const PACKAGE = "@opencode/ai/providers/openai-compatible";
 const KEY = "deepseek-v4.1-flash";
@@ -100,9 +109,54 @@ function chainFixture() {
 	};
 }
 
+function fourProviderHost() {
+	return {
+		model: {
+			list: async () => ({
+				data: ["p1", "p2", "p3", "p4"].map((providerID) => ({
+					enabled: true,
+					modelID: KEY,
+					name: "DeepSeek V4.1 Flash",
+					package: PACKAGE,
+					providerID,
+					settings: { baseURL: `https://${providerID}.invalid/v1` },
+					type: "chat",
+				})),
+			}),
+		},
+	} as never;
+}
+
+async function warmRemote(db: Database, map: Record<string, unknown[]>) {
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string) => {
+		const base = Object.keys(map).find((entry) =>
+			String(url).startsWith(entry),
+		);
+		if (!base) return new Response("{}", { status: 404 });
+		return new Response(JSON.stringify({ data: map[base] }), {
+			headers: { "content-type": "application/json" },
+			status: 200,
+		});
+	}) as unknown as typeof fetch;
+	try {
+		invalidateRemoteModels();
+		await refreshRemoteModels(
+			db,
+			["p1", "p2", "p3", "p4"].map((providerID) => ({
+				baseURL: `https://${providerID}.invalid/v1`,
+				providerID,
+			})),
+		);
+	} finally {
+		globalThis.fetch = original;
+	}
+}
+
 beforeEach(() => {
 	clearLog();
 	invalidateCatalog();
+	invalidateRemoteModels();
 	resetRouteMemory();
 });
 
@@ -224,61 +278,162 @@ describe("command read parity", () => {
 		expect(diagRolling).toContain("Context mode: rolling");
 		expect(diagRolling).toContain("Rolling keep: 20");
 	});
-	test("unknown command explains unpublished windows and hides manual size in auto", async () => {
+	test("unknown command explains four modes and hides custom size outside custom mode", async () => {
 		const db = freshDb();
 		const help = await runCommand({ ctx: {} as never, db, raw: "help" });
-		expect(help).toContain("unknown auto|manual|<value>|default");
-		expect(help).toContain("does not publish");
-		expect(help).toContain("smallest published");
-		expect(help).toContain("manual");
+		expect(help).toContain(
+			"unknown auto|largest|smallest|manual|custom|<value>|default",
+		);
+		expect(help).toContain("most providers agree");
+		expect(help).toContain("largest");
+		expect(help).toContain("smallest");
+		expect(help).toContain("custom");
 
 		const usage = await runCommand({ ctx: {} as never, db, raw: "unknown" });
 		expect(usage).toContain("Usage: /balancer unknown");
-		expect(usage).toContain("does not publish");
+		expect(usage).toContain("most providers agree");
 
-		const auto = await runCommand({ ctx: {} as never, db, raw: "settings" });
-		expect(auto).toContain("Unpublished window: borrow smallest published");
-		expect(auto).not.toContain("Manual size");
-
-		const manual = await runCommand({
-			ctx: {} as never,
-			db,
-			raw: "unknown 200",
-		});
-		expect(manual).toContain("Unpublished windows use the manual size (200k)");
-		const manualOut = await runCommand({
+		const defaults = await runCommand({
 			ctx: {} as never,
 			db,
 			raw: "settings",
 		});
-		expect(manualOut).toContain("Unpublished window: use one manual size");
-		expect(manualOut).toContain("Manual size: 200 (200k)");
+		expect(defaults).toContain("Unpublished window: dynamic (auto)");
+		expect(defaults).not.toContain("Custom size");
 
-		// Switching back to auto keeps the stored size for RPC/UI round trips,
-		// but the summary no longer offers it as an active setting.
-		await runCommand({ ctx: {} as never, db, raw: "unknown auto" });
-		const back = await runCommand({ ctx: {} as never, db, raw: "settings" });
-		expect(back).toContain("Unpublished window: borrow smallest published");
-		expect(back).not.toContain("Manual size");
+		const largest = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown largest",
+		});
+		expect(largest).toContain(
+			"Unpublished windows borrow the largest published window from an identically named model on another provider.",
+		);
+		expect(
+			await runCommand({ ctx: {} as never, db, raw: "settings" }),
+		).toContain("Unpublished window: borrow largest published");
 
-		await runCommand({ ctx: {} as never, db, raw: "unknown manual" });
-		const again = await runCommand({ ctx: {} as never, db, raw: "settings" });
-		expect(again).toContain("Unpublished window: use one manual size");
-		expect(again).toContain("Manual size: 200 (200k)");
+		const smallest = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown smallest",
+		});
+		expect(smallest).toContain(
+			"Unpublished windows borrow the smallest published window from an identically named model on another provider.",
+		);
+		expect(
+			await runCommand({ ctx: {} as never, db, raw: "settings" }),
+		).toContain("Unpublished window: borrow smallest published");
+
+		const custom = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown custom",
+		});
+		expect(custom).toContain(
+			"Unpublished windows use one custom size; no size is stored yet.",
+		);
+		expect(readUnknownWindowMode(db)).toBe("manual");
+		expect(
+			await runCommand({ ctx: {} as never, db, raw: "settings" }),
+		).toContain("Unpublished window: custom");
+
+		const manual = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown manual",
+		});
+		expect(manual).toContain("Unpublished windows use one custom size");
+
+		const sized = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown 200",
+		});
+		expect(sized).toContain("Unpublished windows use the custom size (200k).");
+		const sizedOut = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(sizedOut).toContain("Unpublished window: custom");
+		expect(sizedOut).toContain("Custom size: 200 (200k)");
+
+		// Switching to a borrow mode keeps the stored custom size but hides it.
+		await runCommand({ ctx: {} as never, db, raw: "unknown largest" });
+		const hidden = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(hidden).toContain("Unpublished window: borrow largest published");
+		expect(hidden).not.toContain("Custom size");
+
+		writeUnknownWindowFallback(db, "p1", KEY);
+		const reset = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown default",
+		});
+		expect(reset).toContain("Cleared learned unpublished-window fallbacks.");
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "learned unpublished-window fallbacks cleared",
+		});
+		expect(readUnknownWindowFallback(db, "p1", KEY)).toBe(false);
+		expect(readUnknownWindowMode(db)).toBe("auto");
+		expect(readUnknownWindowSize(db)).toBeUndefined();
+
+		const again = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "unknown default",
+		});
+		expect(again).toBe("Unpublished windows already use dynamic (auto).");
+	});
+	test("unknown default invalidates a cached fallback catalog even when mode is already auto and size is unset", async () => {
+		const db = freshDb();
+		for (const providerID of ["p1", "p2", "p3", "p4"]) {
+			saveAccount(db, providerID, "a", apiAuth(`sk-${providerID}`));
+		}
+		const host = fourProviderHost();
+		await warmRemote(db, {
+			"https://p1.invalid/v1": [{ id: KEY }],
+			"https://p2.invalid/v1": [{ context_length: 1_048_000, id: KEY }],
+			"https://p3.invalid/v1": [{ context_length: 1_048_000, id: KEY }],
+			"https://p4.invalid/v1": [{ context_length: 200_000, id: KEY }],
+		});
+		writeUnknownWindowFallback(db, "p1", KEY);
+		expect(readUnknownWindowMode(db)).toBe("auto");
+		expect(readUnknownWindowSize(db)).toBeUndefined();
+
+		const p1 = (catalog: Awaited<ReturnType<typeof loadCatalog>>) =>
+			catalog.families
+				.find((family) => family.key === KEY)
+				?.targets.find((target) => target.providerID === "p1");
+
+		invalidateCatalog();
+		const before = await loadCatalog(host, db);
+		expect(p1(before)).toMatchObject({
+			assumedFrom: "p4",
+			context: 200_000,
+		});
 
 		const reset = await runCommand({
 			ctx: {} as never,
 			db,
 			raw: "unknown default",
 		});
-		expect(reset).toContain("unset");
-		const cleared = await runCommand({
-			ctx: {} as never,
-			db,
-			raw: "settings",
+		expect(reset).toContain("Cleared learned unpublished-window fallbacks.");
+		expect(readUnknownWindowFallback(db, "p1", KEY)).toBe(false);
+
+		// No manual invalidation: the command itself must drop the module cache.
+		const after = await loadCatalog(host, db);
+		expect(p1(after)).toMatchObject({
+			assumedFrom: "p2",
+			context: 1_048_000,
+			contextSource: "assumed",
 		});
-		expect(cleared).toContain("Unpublished window: borrow smallest published");
-		expect(cleared).not.toContain("Manual size");
 	});
 	test("chains lists a stored row with its count", async () => {
 		const db = freshDb();
@@ -580,5 +735,184 @@ describe("model queries that name variants", () => {
 				(target) => `${target.providerID}:${target.modelID}`,
 			),
 		).toEqual(["p1:deepseek-v4.1-flash", "p2:deepseek-v4.1-eco"]);
+	});
+});
+
+describe("chain repeated provider commands", () => {
+	function accounts(db: Database) {
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		saveAccount(db, "p2", "a", apiAuth("k2"));
+	}
+	const keys = (db: Database) =>
+		getStoredChain(db, KEY)?.targets.map(
+			(target) => `${target.providerID}:${target.modelID}`,
+		);
+
+	test("chain add and remove with model words work through the command parser", async () => {
+		const db = freshDb();
+		accounts(db);
+		const added = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} add p1 deepseek 4.1 eco`,
+		});
+		expect(added).toContain("Added p1 deepseek-v4.1-eco.");
+		expect(keys(db)).toEqual([`p1:${KEY}`, "p1:deepseek-v4.1-eco"]);
+
+		const duplicate = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} add p1 deepseek 4.1 eco`,
+		});
+		expect(duplicate.toLowerCase()).toContain("already");
+
+		await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} up p1 deepseek 4.1 eco`,
+		});
+		expect(keys(db)).toEqual(["p1:deepseek-v4.1-eco", `p1:${KEY}`]);
+
+		await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} up p1 deepseek 4.1 flash`,
+		});
+		expect(keys(db)).toEqual([`p1:${KEY}`, "p1:deepseek-v4.1-eco"]);
+
+		const removed = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} remove p1 deepseek 4.1 eco`,
+		});
+		expect(removed).toContain("Removed p1 deepseek-v4.1-eco");
+		expect(keys(db)).toEqual([`p1:${KEY}`]);
+
+		await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} add p1 deepseek 4.1 eco`,
+		});
+		await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} add p1 deepseek 4.1 cloud`,
+		});
+		expect(keys(db)).toEqual([
+			`p1:${KEY}`,
+			"p1:deepseek-v4.1-eco",
+			"p1:deepseek-v4.1-cloud",
+		]);
+
+		const ambiguous = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} remove p1 deepseek 4.1`,
+		});
+		expect(ambiguous).toContain("matches");
+		expect(ambiguous).toContain("p1 targets");
+		expect(ambiguous).toContain("Use the exact id.");
+		expect(keys(db)).toEqual([
+			`p1:${KEY}`,
+			"p1:deepseek-v4.1-eco",
+			"p1:deepseek-v4.1-cloud",
+		]);
+	});
+
+	test("chain reset and automatic order are unchanged", async () => {
+		const db = freshDb();
+		accounts(db);
+		const automatic = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY}`,
+		});
+		expect(automatic).toContain("automatic order");
+
+		saveChain(db, {
+			familyKey: KEY,
+			label: "DeepSeek V4.1 Flash",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: KEY,
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "deepseek-v4.1-eco",
+					providerID: "p1",
+				},
+			],
+		});
+		invalidateCatalog();
+		const detail = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY}`,
+		});
+		expect(detail).toContain("custom order");
+
+		const reset = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY} reset`,
+		});
+		expect(reset.toLowerCase()).toContain("automatic");
+		expect(getStoredChain(db, KEY)).toBeUndefined();
+		const after = await runCommand({
+			ctx: variantCtx(),
+			db,
+			raw: `chain ${KEY}`,
+		});
+		expect(after).toContain("automatic order");
+	});
+});
+
+describe("use toggle commands", () => {
+	test("use toggles the same pending credential through the command", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		saveAccount(db, "p1", "b", apiAuth("k2"));
+		saveAccount(db, "p2", "a", apiAuth("k3"));
+		const ctx = workingCtx();
+		expect(await runCommand({ ctx, db, raw: "use p1 a" })).toBe(
+			"Serving with p1/a.",
+		);
+		expect(usePinFor(db)).toMatchObject({ alias: "a", providerID: "p1" });
+		expect(await runCommand({ ctx, db, raw: "use p1 a" })).toBe(
+			"Cleared the pending pick for p1/a.",
+		);
+		expect(usePinFor(db)).toBeUndefined();
+		expect(await runCommand({ ctx, db, raw: "use p1 a" })).toBe(
+			"Serving with p1/a.",
+		);
+		expect(usePinFor(db)).toMatchObject({ alias: "a", providerID: "p1" });
+		expect(await runCommand({ ctx, db, raw: "use p1 b" })).toBe(
+			"Serving with p1/b.",
+		);
+		expect(usePinFor(db)).toMatchObject({ alias: "b", providerID: "p1" });
+	});
+
+	test("use toggles when no model catalogue is available", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		const ctx = {} as never;
+		expect(await runCommand({ ctx, db, raw: "use p1 a" })).toBe(
+			"Serving with p1/a.",
+		);
+		expect(usePinFor(db)).toMatchObject({ alias: "a", providerID: "p1" });
+		expect(await runCommand({ ctx, db, raw: "use p1 a" })).toBe(
+			"Cleared the pending pick for p1/a.",
+		);
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("use help says repeating a pending pick clears it", async () => {
+		const db = freshDb();
+		const out = await runCommand({ ctx: {} as never, db, raw: "help" });
+		expect(out).toContain("use <provider> <alias>");
+		expect(out).toContain("repeat while pending to clear");
 	});
 });

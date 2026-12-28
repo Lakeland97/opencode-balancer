@@ -20,7 +20,7 @@ import {
 import { getBalancingEnabled } from "../core/priority";
 import { getRebalanceAuto, readRebalance } from "../core/rebalance";
 import { Balancer } from "../rpc";
-import { listChainRows } from "./chain-actions";
+import { listChainRows, routableModelsFor, sameWire } from "./chain-actions";
 import { writeCheckEvery, writeCheckEveryAuto } from "./check-every";
 import { nextCheckAt } from "./hooks";
 import { clearLog, readLog } from "./log";
@@ -85,43 +85,47 @@ export async function registerBalancerRpc({
 				providerID: string;
 				package?: string;
 			};
-			const list = await ctx.model.list();
-			return {
-				models: list.data
-					.filter(
-						(model) =>
-							model.providerID === providerID &&
-							(!model.type || model.type === "chat") &&
-							model.enabled !== false &&
-							typeof model.settings?.baseURL === "string" &&
-							// A row speaks one wire format; a model from another
-							// would be refused when it was added, so it must not be
-							// offered in the first place.
-							(wire === undefined || (model.package ?? "") === wire),
-					)
-					.map((model) => ({
-						modelID: model.modelID,
-						name: model.name ?? model.modelID,
-					})),
-			};
+			// The declared host rows merged with the catalog's family routes for
+			// this provider (remote/declared-only catalogue rows included), so a
+			// provider with no `ctx.model.list()` row still offers its models.
+			const candidates = await routableModelsFor(ctx, db, providerID);
+			const seen = new Set<string>();
+			const models: Array<{ modelID: string; name: string }> = [];
+			for (const model of candidates) {
+				// A row speaks one wire format; a model from another would be
+				// refused when it was added, so it must not be offered here.
+				if (wire !== undefined && !sameWire(model.package, wire)) continue;
+				if (seen.has(model.modelID)) continue;
+				seen.add(model.modelID);
+				models.push({ modelID: model.modelID, name: model.name });
+			}
+			return { models };
 		},
 
 		chainMove: async (input) => {
-			const { key, providerID, to, direction } = input as {
+			const { key, providerID, modelID, to, direction } = input as {
 				key: string;
+				modelID?: string;
 				providerID: string;
 				direction?: "up" | "down";
 				to?: number;
 			};
-			return writeChainMove(ctx, db, { direction, key, providerID, to });
+			return writeChainMove(ctx, db, {
+				direction,
+				key,
+				modelID,
+				providerID,
+				to,
+			});
 		},
 
 		chainRemove: async (input) => {
-			const { key, providerID } = input as {
+			const { key, providerID, modelID } = input as {
 				key: string;
+				modelID?: string;
 				providerID: string;
 			};
-			return writeChainRemove(ctx, db, { key, providerID });
+			return writeChainRemove(ctx, db, { key, modelID, providerID });
 		},
 
 		chainReset: async (input) => {

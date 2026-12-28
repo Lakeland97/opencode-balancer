@@ -1,10 +1,16 @@
 import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
-import { clearAccountPark, orderedAccounts } from "../core/accounts";
+import {
+	clearAccountPark,
+	getAccount,
+	orderedAccounts,
+} from "../core/accounts";
+import { now } from "../core/time";
 import type { Account } from "../core/types";
 import { applyAuthToHeaders } from "./apply-auth";
 import { loadCatalog, type ModelFamily } from "./connectors";
 import { recordLog } from "./log";
+import { markRateLimited } from "./request-state";
 import { type ChosenRoute, routeForAccount } from "./routing";
 
 /**
@@ -312,6 +318,26 @@ export async function scanLimitedCredentials(
 			probeAccount({ account, db, doFetch, families, timeoutMs }),
 		),
 	);
+	// A failed probe must leave the credential parked. The old park can be past
+	// its clock by the time the interval fires — the credential was skipped
+	// because it stayed marked limited — and a due check now restarts routing
+	// from the head, so an expired park would let the just-refused credential
+	// serve again immediately. Keep any park still in force, and renew one that
+	// has aged out with the refusal as its reason.
+	for (const outcome of outcomes) {
+		if (outcome.ok) continue;
+		if (outcome.reason === "no model route for this provider") continue;
+		const account = getAccount(db, outcome.providerID, outcome.alias);
+		if (!account || account.rateLimitedUntil == null) continue;
+		if (account.rateLimitedUntil > now()) continue;
+		markRateLimited(
+			db,
+			outcome.providerID,
+			outcome.alias,
+			Math.max(timeoutMs, 60_000),
+			outcome.reason,
+		);
+	}
 	const cleared = outcomes
 		.filter(
 			(outcome): outcome is Extract<ProbeOutcome, { ok: true }> => outcome.ok,

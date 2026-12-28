@@ -3,6 +3,8 @@ import { describe, expect, test } from "bun:test";
 
 import {
 	CONTEXT_KEEP_DEFAULT,
+	clearUnknownWindowFallback,
+	clearUnknownWindowFallbacks,
 	compactionReserve,
 	contextKeepTokens,
 	cutFor,
@@ -24,6 +26,7 @@ import {
 	readLimitSpec,
 	readModelLimit,
 	readModelLimitSpec,
+	readUnknownWindowFallback,
 	readUnknownWindowMode,
 	readUnknownWindowSize,
 	readUnknownWindowTokens,
@@ -37,6 +40,7 @@ import {
 	setUnknownWindowSize,
 	unknownWindowTokens,
 	writeCompactPromptTokens,
+	writeUnknownWindowFallback,
 } from "../core/context";
 import { migrate } from "../core/schema";
 
@@ -495,8 +499,29 @@ describe("the buffer", () => {
 		expect(parseBuffer("   ")).toEqual({ ok: true, size: undefined });
 	});
 
+	test("zero is an explicit no-buffer choice, and keeps no reserve", () => {
+		expect(parseBuffer("0")).toEqual({ ok: true, size: { tokens: 0 } });
+		expect(parseBuffer("0k")).toEqual({ ok: true, size: { tokens: 0 } });
+		expect(parseBuffer("0%")).toEqual({ ok: true, size: { percent: 0 } });
+		expect(compactionReserve({ buffer: { tokens: 0 }, ceiling: 200_000 })).toBe(
+			0,
+		);
+		expect(
+			compactionReserve({ buffer: { percent: 0 }, ceiling: 200_000 }),
+		).toBe(0);
+		// A 250k limit on a 200k model cuts at the model's whole window, not at
+		// 180k from the floor; rolling and trim have no summary request to room for.
+		expect(
+			effectiveThreshold({
+				buffer: { tokens: 0 },
+				globalLimit: { tokens: 250_000 },
+				realContext: 200_000,
+			}),
+		).toBe(200_000);
+	});
+
 	test("anything else is refused rather than stored as nothing", () => {
-		for (const bad of ["lots", "0", "0%", "100%", "20%%", "-5", "2m"]) {
+		for (const bad of ["lots", "100%", "20%%", "-5", "2m"]) {
 			expect(parseBuffer(bad).ok).toBe(false);
 		}
 	});
@@ -631,6 +656,10 @@ describe("the buffer", () => {
 		setBuffer(db, "20");
 		expect(readBuffer(db)).toBe("20");
 		expect(readBufferSpec(db)).toEqual({ tokens: 20_000 });
+
+		setBuffer(db, "0");
+		expect(readBuffer(db)).toBe("0");
+		expect(readBufferSpec(db)).toEqual({ tokens: 0 });
 
 		setBuffer(db, "");
 		expect(readBuffer(db)).toBeUndefined();
@@ -798,18 +827,69 @@ describe("the context mode and rolling keep", () => {
 });
 
 describe("the global unknown window", () => {
-	test("modes are automatic by default and switch round trip", () => {
+	test("modes accept auto, largest, smallest and manual and invalid stored values fall back to auto", () => {
 		const db = freshDb();
 		expect(readUnknownWindowMode(db)).toBe("auto");
-		setUnknownWindowMode(db, "manual");
-		expect(readUnknownWindowMode(db)).toBe("manual");
-		setUnknownWindowMode(db, "auto");
-		expect(readUnknownWindowMode(db)).toBe("auto");
+		for (const mode of ["largest", "smallest", "manual", "auto"] as const) {
+			setUnknownWindowMode(db, mode);
+			expect(readUnknownWindowMode(db)).toBe(mode);
+		}
 
-		db.query(
-			"INSERT INTO settings (key, value) VALUES ('unknown_window_mode', 'sometimes') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-		).run();
-		expect(readUnknownWindowMode(db)).toBe("auto");
+		for (const stored of ["sometimes", "custom", "LARGEST", ""]) {
+			db.query(
+				"INSERT INTO settings (key, value) VALUES ('unknown_window_mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			).run(stored);
+			expect(readUnknownWindowMode(db)).toBe("auto");
+		}
+	});
+
+	test("learned fallback flags are per provider and normalized model and can be cleared", () => {
+		const db = freshDb();
+		expect(
+			readUnknownWindowFallback(db, "p1", "deepseek/deepseek-v4.1-flash"),
+		).toBe(false);
+		expect(
+			writeUnknownWindowFallback(db, "p1", "deepseek/deepseek-v4.1-flash"),
+		).toBe(true);
+		expect(writeUnknownWindowFallback(db, "p1", "deepseek-v4.1-flash")).toBe(
+			false,
+		); // normalized same pair
+		expect(readUnknownWindowFallback(db, "p1", "deepseek-v4.1-flash")).toBe(
+			true,
+		);
+		expect(readUnknownWindowFallback(db, "p1", "deepseek-v4.1-eco")).toBe(
+			false,
+		);
+		expect(readUnknownWindowFallback(db, "p2", "deepseek-v4.1-flash")).toBe(
+			false,
+		);
+		expect(writeUnknownWindowFallback(db, "p2", "deepseek-v4.1-flash")).toBe(
+			true,
+		);
+		expect(clearUnknownWindowFallback(db, "p1", "deepseek-v4.1-flash")).toBe(
+			true,
+		);
+		expect(readUnknownWindowFallback(db, "p1", "deepseek-v4.1-flash")).toBe(
+			false,
+		);
+		expect(readUnknownWindowFallback(db, "p2", "deepseek-v4.1-flash")).toBe(
+			true,
+		);
+		expect(clearUnknownWindowFallbacks(db)).toBe(1);
+		expect(readUnknownWindowFallback(db, "p2", "deepseek-v4.1-flash")).toBe(
+			false,
+		);
+	});
+
+	test("clearing fallbacks leaves mode and custom size untouched", () => {
+		const db = freshDb();
+		setUnknownWindowMode(db, "manual");
+		setUnknownWindowSize(db, "200");
+		writeUnknownWindowFallback(db, "p1", "alpha-1");
+		expect(clearUnknownWindowFallbacks(db)).toBe(1);
+		expect(readUnknownWindowMode(db)).toBe("manual");
+		expect(readUnknownWindowSize(db)).toBe("200");
+		expect(readUnknownWindowFallback(db, "p1", "alpha-1")).toBe(false);
 	});
 
 	test("a manual size accepts sizes only and refuses shares", () => {

@@ -24,7 +24,6 @@ const copy = Object.freeze({
 	defaultValue: "default",
 	diagnostics: "diagnostics",
 	enforce: "enforce",
-	everyProviderUsed: "every provider is already in this chain",
 	expand: "expand all",
 	free: "free",
 	globalShare: "global",
@@ -40,6 +39,7 @@ const copy = Object.freeze({
 	necessary: "when necessary",
 	newChain: "new chain",
 	noChains: "No chains.",
+	noProviders: "no providers saved",
 	noReason: "no reason was recorded for this park",
 	notReadYet: "not read yet",
 	open: "Open Balancer",
@@ -55,10 +55,12 @@ const copy = Object.freeze({
 	title: "Balancer",
 	trim: "trim to limit",
 	unknownWindow: "unpublished window",
-	unknownWindowBorrow: "borrow smallest published",
-	unknownWindowManual: "use one manual size",
+	unknownWindowAuto: "dynamic (auto)",
+	unknownWindowLargest: "borrow largest published",
+	unknownWindowManual: "custom",
 	unknownWindowMode: "unpublished window",
-	unknownWindowSize: "manual size",
+	unknownWindowSize: "custom size",
+	unknownWindowSmallest: "borrow smallest published",
 	unset: "unset",
 	use: "use",
 	values: "values",
@@ -69,4 +71,35 @@ function t(key) {
 	return copy[key] !== undefined ? copy[key] : key;
 }
 
-module.exports = { copy, t };
+/** Any value as one of the four modes, defaulting to dynamic consensus. */
+function normalizeUnknownWindowMode(mode) {
+	return mode === "largest" || mode === "smallest" || mode === "manual"
+		? mode
+		: "auto";
+}
+
+/** The label for a stored mode; anything unknown reads as dynamic consensus. */
+function unknownWindowModeLabel(mode) {
+	if (mode === "largest") return copy.unknownWindowLargest;
+	if (mode === "smallest") return copy.unknownWindowSmallest;
+	if (mode === "manual") return copy.unknownWindowManual;
+	return copy.unknownWindowAuto;
+}
+
+/** The four picker options, shared by the GUI and TUI. */
+function unknownWindowModeOptions() {
+	return [
+		{ label: copy.unknownWindowAuto, value: "auto" },
+		{ label: copy.unknownWindowLargest, value: "largest" },
+		{ label: copy.unknownWindowSmallest, value: "smallest" },
+		{ label: copy.unknownWindowManual, value: "manual" },
+	];
+}
+
+module.exports = {
+	copy,
+	normalizeUnknownWindowMode,
+	t,
+	unknownWindowModeLabel,
+	unknownWindowModeOptions,
+};

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { copy as coreCopy } from "../copy";
+import {
+	copy as coreCopy,
+	normalizeUnknownWindowMode as coreNormalizeUnknownWindowMode,
+	unknownWindowModeLabel as coreUnknownWindowModeLabel,
+	unknownWindowModeOptions as coreUnknownWindowModeOptions,
+} from "../copy";
 import * as coreChainView from "../core/chain-view";
 import * as coreContext from "../core/context";
 import * as coreFormat from "../core/format";
@@ -88,10 +93,115 @@ describe("GUI plugin helper copies", () => {
 		expect(pluginCopy.t("trim")).toBe("trim to limit");
 	});
 
+	test("unknown-window helpers match core and expose four ordered options", () => {
+		const modes: unknown[] = [
+			"auto",
+			"largest",
+			"smallest",
+			"manual",
+			"custom",
+			"LARGEST",
+			"",
+			undefined,
+			null,
+			42,
+		];
+		for (const mode of modes) {
+			expect(pluginCopy.unknownWindowModeLabel(mode)).toBe(
+				coreUnknownWindowModeLabel(mode),
+			);
+			expect(pluginCopy.normalizeUnknownWindowMode(mode)).toBe(
+				coreNormalizeUnknownWindowMode(mode),
+			);
+		}
+		expect(pluginCopy.unknownWindowModeOptions()).toEqual(
+			coreUnknownWindowModeOptions(),
+		);
+		expect(coreUnknownWindowModeOptions()).toEqual([
+			{ label: "dynamic (auto)", value: "auto" },
+			{ label: "borrow largest published", value: "largest" },
+			{ label: "borrow smallest published", value: "smallest" },
+			{ label: "custom", value: "manual" },
+		]);
+		expect(coreUnknownWindowModeLabel("auto")).toBe("dynamic (auto)");
+		expect(coreUnknownWindowModeLabel("largest")).toBe(
+			"borrow largest published",
+		);
+		expect(coreUnknownWindowModeLabel("smallest")).toBe(
+			"borrow smallest published",
+		);
+		expect(coreUnknownWindowModeLabel("manual")).toBe("custom");
+		expect(coreUnknownWindowModeLabel("bogus")).toBe("dynamic (auto)");
+		for (const mode of ["auto", "largest", "smallest", "manual"] as const) {
+			expect(coreNormalizeUnknownWindowMode(mode)).toBe(mode);
+		}
+		expect(coreNormalizeUnknownWindowMode("custom")).toBe("auto");
+	});
+
+	test("GUI and TUI wire four options, manual-only size and no legacy borrow copy", () => {
+		const sources = {
+			commands: readFileSync(
+				new URL("../server/commands.ts", import.meta.url),
+				"utf8",
+			),
+			coreCopy: readFileSync(new URL("../copy.ts", import.meta.url), "utf8"),
+			guiCopy: readFileSync(
+				new URL("../gui-plugin/copy.js", import.meta.url),
+				"utf8",
+			),
+			guiInit: readFileSync(
+				new URL("../gui-plugin/init.js", import.meta.url),
+				"utf8",
+			),
+			readme: readFileSync(new URL("../../README.md", import.meta.url), "utf8"),
+			tui: readFileSync(new URL("../tui/panel.tsx", import.meta.url), "utf8"),
+		};
+		for (const [name, source] of Object.entries(sources)) {
+			expect(source, name).not.toContain("unknownWindowBorrow");
+		}
+
+		const gui = sources.guiInit;
+		expect(gui).toMatch(
+			/state\.unknownWindowMode\s*=\s*normalizeUnknownWindowMode\(\s*unknownState\?\.mode,?\s*\)/,
+		);
+		expect(gui).toMatch(/options:\s*unknownWindowModeOptions\(\)/);
+		expect(gui).toMatch(
+			/const mode = normalizeUnknownWindowMode\(event\.value\)/,
+		);
+		expect(gui).toMatch(
+			/unknownWindowModeLabel\(\s*state\.unknownWindowMode,?\s*\)/,
+		);
+		const guiGuard = gui.indexOf('if (state.unknownWindowMode === "manual")');
+		const guiLabel = gui.indexOf('"unknown-window-size-label"');
+		expect(guiGuard).toBeGreaterThan(-1);
+		expect(guiLabel).toBeGreaterThan(guiGuard);
+		expect(gui).toMatch(
+			/state\.unknownWindowMode === "manual" && state\.unknownWindowSize/,
+		);
+
+		const tui = sources.tui;
+		expect(tui).toMatch(
+			/unknownWindowModeOptions\(\)[\s\S]{0,200}?title:\s*option\.label,[\s\S]{0,80}?value:\s*option\.value/,
+		);
+		expect(tui).toMatch(
+			/normalizeUnknownWindowMode\(\s*unknownWindow\(\)\.mode,?\s*\)/,
+		);
+		expect(
+			tui.match(/unknownWindowModeLabel\(\s*unknownWindow\(\)\.mode,?\s*\)/g)
+				?.length ?? 0,
+		).toBeGreaterThanOrEqual(2);
+		expect(tui).toMatch(
+			/<Show when=\{unknownWindow\(\)\.mode === "manual"\}>[\s\S]{0,400}?itemID\("unknown-window-size"\)/,
+		);
+		expect(tui).toMatch(
+			/if \(unknownWindow\(\)\.mode === "manual"\) \{[\s\S]{0,200}?id: "unknown-window-size"/,
+		);
+	});
+
 	test("context readout arithmetic matches core", () => {
 		expect(pluginContext.MAX_PERCENT).toBe(coreContext.MAX_PERCENT);
 		for (const limit of ["", "200", "10%", "272", "abc", "100%", "1m"]) {
-			for (const buffer of ["", "20", "5%", "0.5", "10%"]) {
+			for (const buffer of ["", "20", "5%", "0.5", "10%", "0", "0%"]) {
 				for (const enforce of ["always", "necessary"]) {
 					for (const real of [undefined, 200_000, 1_000_000, 64_000]) {
 						expect(pluginContext.cutFor(limit, buffer, enforce, real)).toBe(
@@ -380,4 +490,345 @@ describe("GUI plugin helper copies", () => {
 			before[0],
 		]);
 	});
+});
+
+test("use control wording matches core", () => {
+	for (const pending of [false, true]) {
+		expect(pluginFormat.useAction(pending)).toEqual(
+			coreFormat.useAction(pending),
+		);
+	}
+});
+
+test("plugin chain-view copies targetRowKey and matchingTarget from core", () => {
+	const targets = [
+		target({
+			context: 200_000,
+			modelID: "m1",
+			providerID: "p1",
+			resolved: "m1",
+		}),
+		target({
+			context: 1_000_000,
+			modelID: "m2",
+			providerID: "p1",
+			resolved: "m2-free",
+		}),
+	];
+	expect(typeof pluginChainView.targetRowKey).toBe("function");
+	expect(typeof pluginChainView.matchingTarget).toBe("function");
+	for (const key of [
+		["row", "p1", "m1"],
+		["row", "p1", "m2"],
+		["other", "p1", "m1"],
+	] as const) {
+		expect(pluginChainView.targetRowKey(key[0], key[1], key[2])).toBe(
+			coreChainView.targetRowKey(key[0], key[1], key[2]),
+		);
+	}
+	for (const [providerID, modelID] of [
+		["p1", "m1"],
+		["p1", "m2"],
+		["p1", "m2-free"],
+		["p1", undefined],
+		["p1", "missing"],
+		["p2", "m1"],
+	] as const) {
+		expect(
+			pluginChainView.matchingTarget(targets, providerID, modelID),
+		).toEqual(coreChainView.matchingTarget(targets, providerID, modelID));
+	}
+	expect(pluginChainView.matchingTarget(targets, "p1", "m1")?.modelID).toBe(
+		"m1",
+	);
+	expect(
+		pluginChainView.matchingTarget(targets, "p1", "m2-free")?.modelID,
+	).toBe("m2");
+	expect(pluginChainView.matchingTarget(targets, "p1")).toEqual(targets[0]);
+	expect(
+		pluginChainView.matchingTarget(targets, "p1", "missing"),
+	).toBeUndefined();
+	expect(pluginCopy.copy.noProviders).toBe("no providers saved");
+	expect(coreCopy.noProviders).toBe("no providers saved");
+	expect("everyProviderUsed" in coreCopy).toBe(false);
+	expect("everyProviderUsed" in pluginCopy.copy).toBe(false);
+	for (const source of [
+		readFileSync(new URL("../copy.ts", import.meta.url), "utf8"),
+		readFileSync(new URL("../gui-plugin/copy.js", import.meta.url), "utf8"),
+	]) {
+		expect(source).not.toContain("everyProviderUsed");
+	}
+});
+
+test("plugin chain-view targetRowLabel matches core for in-use and expanded rows", () => {
+	expect(typeof pluginChainView.targetRowLabel).toBe("function");
+	expect(typeof coreChainView.targetRowLabel).toBe("function");
+	const rows = [
+		target({
+			name: "DeepSeek V4.1 Flash 1214",
+			resolved: "deepseek-v4.1-flash-1214",
+			state: "available",
+		}),
+		target({
+			name: "DeepSeek V4.1 Flash 1214",
+			resolved: "deepseek-v4.1-flash-1214",
+			state: "in use",
+		}),
+		target({
+			name: "DeepSeek V4.1 Flash 1214",
+			resolved: "deepseek-v4.1-flash-1214",
+			state: "in use, limited",
+		}),
+		target({
+			name: "DeepSeek V4.1 Flash 1214",
+			resolved: "deepseek-v4.1-flash-1214",
+			state: "pending",
+		}),
+		target({
+			name: "deepseek-v4.1-flash-1214",
+			resolved: "deepseek-v4.1-flash-1214",
+			state: "in use",
+		}),
+		target({
+			name: "",
+			resolved: "deepseek-v4.1-flash-1214",
+			state: "in use",
+		}),
+	];
+	for (const row of rows) {
+		for (const expanded of [undefined, false, true]) {
+			expect(pluginChainView.targetRowLabel(row, expanded)).toBe(
+				coreChainView.targetRowLabel(row, expanded),
+			);
+		}
+	}
+	expect(coreChainView.targetRowLabel(rows[1]!)).toBe(
+		"DeepSeek V4.1 Flash 1214 (deepseek-v4.1-flash-1214)",
+	);
+	expect(coreChainView.targetRowLabel(rows[2]!, true)).toBe(
+		"deepseek-v4.1-flash-1214",
+	);
+});
+
+test("GUI and TUI render the message banner and address targets by provider and model", () => {
+	const gui = readFileSync(
+		new URL("../gui-plugin/init.js", import.meta.url),
+		"utf8",
+	);
+	const tui = readFileSync(
+		new URL("../tui/panel.tsx", import.meta.url),
+		"utf8",
+	);
+	const coreCopySource = readFileSync(
+		new URL("../copy.ts", import.meta.url),
+		"utf8",
+	);
+	const guiCopySource = readFileSync(
+		new URL("../gui-plugin/copy.js", import.meta.url),
+		"utf8",
+	);
+
+	expect(gui).toMatch(
+		/const\s*\{[^}]*\btargetRowKey\b[^}]*\}\s*=\s*require\("\.\/chain-view\.js"\)/,
+	);
+	expect(gui).toMatch(
+		/const\s*\{[^}]*\bmatchingTarget\b[^}]*\}\s*=\s*require\("\.\/chain-view\.js"\)/,
+	);
+	expect(gui).toMatch(
+		/const\s*\{[^}]*\btargetRowLabel\b[^}]*\}\s*=\s*require\("\.\/chain-view\.js"\)/,
+	);
+	expect(gui).toContain("targetRowLabel(target, open)");
+	expect(gui).toMatch(/if \(state\.message\) \{[\s\S]{0,160}?children\.push\(/);
+	expect(gui).toMatch(
+		/ui\.text\(state\.message,\s*\{[\s\S]{0,160}?key: "panel-message"/,
+	);
+	const renderPanelGui = gui.slice(gui.indexOf("function renderPanel"));
+	expect(renderPanelGui).toContain('state.message || ""');
+
+	const addableBlock =
+		/function addableProviders\([^)]*\) \{[\s\S]*?\n\t\}/.exec(gui)?.[0] ?? "";
+	expect(addableBlock).not.toBe("");
+	expect(addableBlock).not.toContain("chain.targets");
+	expect(gui).toContain(
+		"targetRowKey(chain.key, target.providerID, target.modelID)",
+	);
+	expect(gui).toMatch(
+		/call\("chainMove",\s*\{[\s\S]{0,200}?modelID: target\.modelID/,
+	);
+	expect(gui).toMatch(
+		/call\("chainRemove",\s*\{[\s\S]{0,160}?modelID: target\.modelID/,
+	);
+	expect(gui).toContain('t("noProviders")');
+	expect(gui).toMatch(
+		/disabled: addable\.length === 0,\s*help: addable\.length === 0 \? t\("noProviders"\)/,
+	);
+	expect(gui).not.toContain("everyProviderUsed");
+
+	const guiRun =
+		/async function run\(action\) \{[\s\S]*?\n\t\}/.exec(gui)?.[0] ?? "";
+	expect(guiRun).toContain("return reply");
+
+	const addTargetBlock =
+		/async function addTarget\(chainKey, modelID\) \{[\s\S]*?\n\t\}/.exec(
+			gui,
+		)?.[0] ?? "";
+	expect(addTargetBlock).toContain("const reply = await run(");
+	const guardAt = addTargetBlock.indexOf("reply?.ok === true");
+	const clearAt = addTargetBlock.indexOf('state.adding = ""');
+	expect(guardAt).toBeGreaterThan(-1);
+	expect(clearAt).toBeGreaterThan(guardAt);
+
+	const contextBlock =
+		/function currentRowContext\(props\) \{[\s\S]*?\n\t\}/.exec(gui)?.[0] ?? "";
+	expect(contextBlock).toContain(
+		"matchingTarget(row.targets, serving.providerID, serving.modelID)",
+	);
+	expect(contextBlock).not.toMatch(
+		/\.find\(\(entry\)\s*=>\s*entry\.providerID === serving\.providerID\)/,
+	);
+
+	expect(tui).toMatch(
+		/import\s*\{[^}]*\btargetRowLabel\b[^}]*\}\s*from\s*"\.\.\/core\/chain-view"/,
+	);
+	expect(tui).toMatch(
+		/targetRowLabel\(\s*target,\s*openId\(\) === rowKey,?\s*\)/,
+	);
+	expect(tui).toMatch(
+		/<Show when=\{message\(\)\}>[\s\S]{0,120}?<text>\{message\(\)\}<\/text>[\s\S]{0,20}?<\/Show>/,
+	);
+	expect(tui).not.toContain("Nothing here for errors");
+	expect(tui).not.toContain("everyProviderUsed");
+
+	const tuiRun =
+		/const run = async \(action: \(\) => Promise<unknown>\) => \{[\s\S]*?\n\t\};/.exec(
+			tui,
+		)?.[0] ?? "";
+	expect(tuiRun).toContain("return reply");
+
+	const startAddBlock =
+		/const startAdd = async \(chain: Chain\) => \{[\s\S]*?\n\t\};/.exec(
+			tui,
+		)?.[0] ?? "";
+	expect(startAddBlock).toContain('setMessage("")');
+	expect(startAddBlock).not.toContain("everyProviderUsed");
+	expect(startAddBlock).not.toContain("used");
+	expect(startAddBlock).toContain("copy.noProviders");
+	expect(startAddBlock).toMatch(/const reply = await run\(/);
+	expect(startAddBlock).toMatch(
+		/if \(reply\?\.ok === true\) \{[\s\S]{0,160}?setCollapsed/,
+	);
+
+	const servedBlock =
+		/const servedContext = \(\) => \{[\s\S]*?\n\t\};/.exec(tui)?.[0] ?? "";
+	expect(servedBlock).toMatch(
+		/matchingTarget\(\s*row\?\.targets \?\? \[\],\s*entry\.providerID,\s*entry\.modelID,?\s*\)/,
+	);
+	expect(servedBlock).not.toContain(
+		"entryTarget.providerID === entry.providerID",
+	);
+
+	expect(
+		(
+			tui.match(
+				/targetRowKey\(\s*chain\.key,\s*target\.providerID,\s*target\.modelID,?\s*\)/g,
+			) ?? []
+		).length,
+	).toBeGreaterThanOrEqual(2);
+	expect(tui).toMatch(
+		/client\.chainRemove\(\{[\s\S]{0,160}?modelID: target\.modelID/,
+	);
+	expect(tui).toMatch(/client\.chainMove\(\{[\s\S]{0,200}?modelID/);
+
+	const moveBlock =
+		/const moveTarget = async \([\s\S]*?\n\t\};/.exec(tui)?.[0] ?? "";
+	expect(moveBlock).toContain("modelID: string");
+	expect(moveBlock).toContain("target.modelID === modelID");
+	expect(moveBlock).toContain("targetRowKey(chain.key, providerID, modelID)");
+	expect(moveBlock).toMatch(/client\.chainMove\(\{[\s\S]{0,200}?modelID/);
+
+	for (const source of [coreCopySource, guiCopySource]) {
+		expect(source).not.toContain("everyProviderUsed");
+	}
+});
+
+test("docs describe repeatable provider targets and per-target limits", () => {
+	const readme = readFileSync(
+		new URL("../../README.md", import.meta.url),
+		"utf8",
+	);
+	const chainsDoc = readFileSync(
+		new URL("../design/model-chains.md", import.meta.url),
+		"utf8",
+	);
+	const parityDoc = readFileSync(
+		new URL("../design/tui-panel-parity.md", import.meta.url),
+		"utf8",
+	);
+	const changeset = readFileSync(
+		new URL("../../.changeset/chain-repeat-targets.md", import.meta.url),
+		"utf8",
+	);
+
+	const readmeText = readme.replace(/\s+/g, " ");
+	const chainsText = chainsDoc.replace(/\s+/g, " ");
+
+	expect(readme).toContain("Each target is a `(provider, model)` pair");
+	expect(readme).toMatch(/chain\s+may repeat a provider/);
+	expect(readme).toContain("remove|up|down <provider> [model]");
+	expect(readme).toContain("target model's own");
+	expect(readme).toContain("package-tag");
+	expect(readme).toContain("free spelling");
+	expect(readme).toContain("row's limit");
+	expect(readme).not.toContain("same provider cannot appear twice");
+	expect(readmeText).toContain("provider priority is authoritative");
+	expect(readmeText).not.toContain("which follows the credential order");
+	expect(readmeText).not.toContain("only when every kept message has an id");
+	for (const phrase of [
+		"derived key",
+		"matching tool-call id",
+		"chained content digest",
+		"leading instruction ids",
+	]) {
+		expect(readmeText).toContain(phrase);
+	}
+
+	expect(chainsDoc).not.toContain(
+		"Two models from the same provider in one chain",
+	);
+	expect(chainsDoc).toContain("provider-priority");
+	expect(chainsDoc).toContain("closest candidate");
+	expect(chainsDoc).toContain("semantic-version");
+	expect(chainsDoc).not.toContain("account-major and class-minor");
+	expect(chainsDoc).toContain(
+		"PRIMARY KEY (family_key, provider_id, model_id)",
+	);
+	expect(chainsDoc).toContain("exact duplicate");
+	expect(chainsDoc).toContain("repeated provider");
+	expect(chainsDoc).toContain("freeVariant");
+	expect(chainsDoc).toContain("target-keyed");
+	for (const stale of [
+		"class/tier-major",
+		"class-major",
+		"class-ordered",
+		"class-first",
+		"provider-order-first",
+		"within-class tiebreak",
+		"tiebreak within one class",
+	]) {
+		expect(readmeText).not.toContain(stale);
+		expect(chainsText).not.toContain(stale);
+	}
+
+	expect(parityDoc).toContain("[model]");
+	expect(parityDoc).toContain("message banner");
+	expect(parityDoc).toContain("stays open");
+	expect(parityDoc).toContain("servedContext");
+	expect(parityDoc).toContain("matchingTarget");
+	expect(parityDoc).toContain("targetRowLabel");
+	expect(parityDoc).toContain("full resolved model ID");
+	expect(parityDoc).not.toContain("everyProviderUsed");
+	expect(parityDoc).not.toContain("only providers not already used");
+
+	expect(changeset).toContain('"@thelioo/opencode-balancer": minor');
+	expect(changeset).toContain("provider and model");
 });

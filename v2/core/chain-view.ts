@@ -31,6 +31,57 @@ function sameTarget(left: Target, right: Target) {
 	);
 }
 
+/** The React/TUI list key for one target: provider and model both identify it. */
+export function targetRowKey(
+	chainKey: string,
+	providerID: string,
+	modelID: string,
+): string {
+	return `${chainKey}:${providerID}:${modelID}`;
+}
+
+/**
+ * The model label for one chain target row.
+ *
+ * An in-use row (including `in use, limited`) names the full resolved model ID
+ * beside the display name; expanded rows show the resolved ID alone. Other rows
+ * keep the compact display name. The GUI copies this helper in chain-view.js.
+ */
+export function targetRowLabel(
+	target: Pick<Target, "name" | "resolved" | "state">,
+	expanded = false,
+): string {
+	if (expanded) return target.resolved;
+	const name = target.name || target.resolved;
+	const inUse = String(target.state ?? "")
+		.split(",")
+		.some((part) => part.trim() === "in use");
+	if (inUse && name !== target.resolved) {
+		return `${name} (${target.resolved})`;
+	}
+	return name;
+}
+
+/**
+ * The target a serving note names: provider and model (or the resolved free
+ * spelling) when a model id is present, provider-only only for legacy notes.
+ */
+export function matchingTarget(
+	targets: readonly Target[],
+	providerID: string,
+	modelID?: string,
+): Target | undefined {
+	const providerTargets = targets.filter(
+		(target) => target.providerID === providerID,
+	);
+	if (modelID) {
+		return providerTargets.find(
+			(target) => target.modelID === modelID || target.resolved === modelID,
+		);
+	}
+	return providerTargets[0];
+}
+
 /**
  * Whether two reads of a row say the same thing.
  *

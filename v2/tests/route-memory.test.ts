@@ -6,10 +6,12 @@ import {
 	noteAnswered,
 	noteIdle,
 	noteServed,
+	noteSessionRow,
 	noteSessionTokens,
 	resetRouteMemory,
 	servedEntries,
 	servedFor,
+	sessionRows,
 	sessionTokens,
 } from "../server/route-memory";
 
@@ -252,5 +254,93 @@ describe("a row nothing answered", () => {
 		expect(storedAt(db)).toBe(at);
 		// A note never marked working stays unmarked: idling it writes nothing.
 		expect(servedFor(db, KEY, at + 2)?.working).toBeUndefined();
+	});
+});
+
+describe("session target rows", () => {
+	const PACKAGE = "@opencode/ai/providers/openai-compatible";
+
+	test("session rows keep one entry per target model and replace a legacy family row", () => {
+		const db = freshDb();
+		const at = 1_000_000;
+		noteSessionRow(
+			db,
+			"s",
+			{
+				context: 200_000,
+				familyKey: "alpha-1",
+				modelID: "m1",
+				package: PACKAGE,
+				providerID: "p1",
+			},
+			at,
+		);
+		noteSessionRow(
+			db,
+			"s",
+			{
+				context: 1_000_000,
+				familyKey: "alpha-1",
+				modelID: "m2",
+				package: PACKAGE,
+				providerID: "p1",
+			},
+			at,
+		);
+		resetRouteMemory();
+		expect(
+			sessionRows(db, "s", at).map((row) => [
+				row.modelID,
+				row.package,
+				row.context,
+			]),
+		).toEqual([
+			["m1", PACKAGE, 200_000],
+			["m2", PACKAGE, 1_000_000],
+		]);
+
+		noteSessionRow(
+			db,
+			"legacy",
+			{ context: 300_000, familyKey: "alpha-1", providerID: "p1" },
+			at - 1,
+		);
+		noteSessionRow(
+			db,
+			"legacy",
+			{
+				context: 400_000,
+				familyKey: "alpha-1",
+				modelID: "m1",
+				package: PACKAGE,
+				providerID: "p1",
+			},
+			at,
+		);
+		resetRouteMemory();
+		const replaced = sessionRows(db, "legacy", at);
+		expect(replaced).toHaveLength(1);
+		expect(replaced[0]?.modelID).toBe("m1");
+		expect(replaced[0]?.package).toBe(PACKAGE);
+		expect(replaced[0]?.context).toBe(400_000);
+
+		noteSessionRow(
+			db,
+			"legacy",
+			{
+				context: 500_000,
+				familyKey: "beta-1",
+				modelID: "b1",
+				package: PACKAGE,
+				providerID: "p2",
+			},
+			at,
+		);
+		resetRouteMemory();
+		expect(
+			sessionRows(db, "legacy", at)
+				.map((row) => row.familyKey)
+				.sort(),
+		).toEqual(["alpha-1", "beta-1"]);
 	});
 });

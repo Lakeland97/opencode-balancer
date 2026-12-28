@@ -12,16 +12,33 @@ import {
 	Show,
 	untrack,
 } from "solid-js";
-import { copy } from "../copy";
-import { mergeChainGroups, mergeChainRows } from "../core/chain-view";
+import {
+	copy,
+	normalizeUnknownWindowMode,
+	unknownWindowModeLabel,
+	unknownWindowModeOptions,
+} from "../copy";
+import {
+	matchingTarget,
+	mergeChainGroups,
+	mergeChainRows,
+	targetRowKey,
+	targetRowLabel,
+} from "../core/chain-view";
 import {
 	bufferTokens,
 	contextKeepTokens,
 	cutFor,
 	formatTokens,
+	type UnknownWindowMode,
 	unknownWindowTokens,
 } from "../core/context";
-import { credentialDetail, formatAttempt, routeMarkers } from "../core/format";
+import {
+	credentialDetail,
+	formatAttempt,
+	routeMarkers,
+	useAction,
+} from "../core/format";
 import { formatRemaining } from "../core/rebalance";
 import { Balancer } from "../rpc";
 import type {
@@ -187,8 +204,10 @@ export function BalancerPanel(props: {
 			const reply = (await action()) as Reply;
 			setMessage(reply.ok ? "" : reply.message);
 			await refresh();
+			return reply;
 		} catch (error) {
 			setMessage(describe(error));
+			return undefined;
 		}
 	};
 
@@ -299,11 +318,15 @@ export function BalancerPanel(props: {
 	};
 
 	const editUnknownWindowMode = async () => {
-		const value = await pick<"auto" | "manual">(copy.unknownWindowMode, [
-			{ title: copy.unknownWindowBorrow, value: "auto" },
-			{ title: copy.unknownWindowManual, value: "manual" },
-		]);
-		if (value === undefined || value === unknownWindow().mode) return;
+		const value = await pick<UnknownWindowMode>(
+			copy.unknownWindowMode,
+			unknownWindowModeOptions().map((option) => ({
+				title: option.label,
+				value: option.value,
+			})),
+		);
+		if (value === undefined) return;
+		if (value === normalizeUnknownWindowMode(unknownWindow().mode)) return;
 		await run(() => client.setUnknownWindowMode({ mode: value }));
 	};
 
@@ -433,21 +456,23 @@ export function BalancerPanel(props: {
 	};
 
 	const startAdd = async (chain: Chain) => {
+		setMessage("");
 		setModelsOpen(true);
-		const used = new Set(chain.targets.map((target) => target.providerID));
-		const choices = providerChoices().filter(
-			(choice) => !used.has(choice.value),
-		);
+		const choices = providerChoices();
 		if (choices.length === 0) {
-			setMessage(copy.everyProviderUsed);
+			setMessage(copy.noProviders);
 			return;
 		}
 		const providerID = await pick(copy.provider, choices);
 		if (providerID === undefined) return;
 		const modelID = await chooseModel(providerID, chain.package);
 		if (modelID === undefined) return;
-		await run(() => client.chainAdd({ key: chain.key, modelID, providerID }));
-		setCollapsed((current) => ({ ...current, [chain.key]: false }));
+		const reply = await run(() =>
+			client.chainAdd({ key: chain.key, modelID, providerID }),
+		);
+		if (reply?.ok === true) {
+			setCollapsed((current) => ({ ...current, [chain.key]: false }));
+		}
 	};
 
 	const editLimit = async (chain: Chain) => {
@@ -459,10 +484,12 @@ export function BalancerPanel(props: {
 	const moveTarget = async (
 		chain: Chain,
 		providerID: string,
+		modelID: string,
 		delta: -1 | 1,
 	) => {
 		const from = chain.targets.findIndex(
-			(target) => target.providerID === providerID,
+			(target) =>
+				target.providerID === providerID && target.modelID === modelID,
 		);
 		if (from === -1) return;
 		const next = grabMove(
@@ -476,6 +503,7 @@ export function BalancerPanel(props: {
 			result = (await client.chainMove({
 				direction: delta < 0 ? "up" : "down",
 				key: chain.key,
+				modelID,
 				providerID,
 			})) as Reply;
 		} catch (error) {
@@ -485,7 +513,7 @@ export function BalancerPanel(props: {
 		}
 		setMessage(result.ok ? "" : result.message);
 		await refresh();
-		const rowKey = `${chain.key}:${providerID}`;
+		const rowKey = targetRowKey(chain.key, providerID, modelID);
 		const grip = items().findIndex(
 			(item) => item.rowKey === rowKey && item.grab?.kind === "target",
 		);
@@ -659,7 +687,11 @@ export function BalancerPanel(props: {
 					}
 					if (isChainCollapsed(chain.key)) continue;
 					for (const target of chain.targets) {
-						const rowKey = `${chain.key}:${target.providerID}`;
+						const rowKey = targetRowKey(
+							chain.key,
+							target.providerID,
+							target.modelID,
+						);
 						list.push({
 							activate: () => setOpenId(openId() === rowKey ? "" : rowKey),
 							id: `${rowKey}:name`,
@@ -669,7 +701,12 @@ export function BalancerPanel(props: {
 							grab: { key: chain.key, kind: "target" },
 							id: `${rowKey}:grip`,
 							moveGrab: (delta) =>
-								void moveTarget(chain, target.providerID, delta < 0 ? -1 : 1),
+								void moveTarget(
+									chain,
+									target.providerID,
+									target.modelID,
+									delta < 0 ? -1 : 1,
+								),
 							rowKey,
 						});
 						list.push({
@@ -677,6 +714,7 @@ export function BalancerPanel(props: {
 								void run(() =>
 									client.chainRemove({
 										key: chain.key,
+										modelID: target.modelID,
 										providerID: target.providerID,
 									}),
 								),
@@ -882,8 +920,10 @@ export function BalancerPanel(props: {
 		const windows = inUse()
 			.map((entry) => {
 				const row = chains().find((chain) => chain.key === entry.familyKey);
-				const target = row?.targets.find(
-					(entryTarget) => entryTarget.providerID === entry.providerID,
+				const target = matchingTarget(
+					row?.targets ?? [],
+					entry.providerID,
+					entry.modelID,
 				);
 				return target?.context ?? row?.context ?? 0;
 			})
@@ -916,6 +956,9 @@ export function BalancerPanel(props: {
 			<text>
 				{`${copy.title}  ${status()?.balancing ? copy.balancing : "off"}`}
 			</text>
+			<Show when={message()}>
+				<text>{message()}</text>
+			</Show>
 			<box id={itemID("balancing")}>
 				<text>{`${mark("balancing")} ${copy.balancing}: ${
 					status()?.balancing ? "on" : "off"
@@ -974,11 +1017,9 @@ export function BalancerPanel(props: {
 				</box>
 			</Show>
 			<box id={itemID("unknown-window-mode")}>
-				<text>{`${mark("unknown-window-mode")} ${copy.unknownWindowMode}: ${
-					unknownWindow().mode === "manual"
-						? copy.unknownWindowManual
-						: copy.unknownWindowBorrow
-				}`}</text>
+				<text>{`${mark("unknown-window-mode")} ${copy.unknownWindowMode}: ${unknownWindowModeLabel(
+					unknownWindow().mode,
+				)}`}</text>
 			</box>
 			<Show when={unknownWindow().mode === "manual"}>
 				<box id={itemID("unknown-window-size")}>
@@ -991,11 +1032,6 @@ export function BalancerPanel(props: {
 					}`}</text>
 				</box>
 			</Show>
-			{/*
-			 * Nothing here for errors or for what is being served: the first
-			 * has no place on a panel that otherwise only reports, and the
-			 * second belongs on the credential's own row below.
-			 */}
 			<text>{copy.providers}</text>
 			<For each={providerEntries(accounts(), priority())}>
 				{(row) => {
@@ -1051,7 +1087,7 @@ export function BalancerPanel(props: {
 									}] ${copy.free}`}</text>
 								</box>
 								<box id={itemID(`${key}:use`)}>
-									<text>{`${mark(`${key}:use`)}[${copy.use}]`}</text>
+									<text>{`${mark(`${key}:use`)}[${copy[useAction(Boolean(row.account?.pending)).label]}]`}</text>
 								</box>
 								<box id={itemID(`${key}:grip`)}>
 									<text>{`${mark(`${key}:grip`)}⠿`}</text>
@@ -1120,7 +1156,11 @@ export function BalancerPanel(props: {
 											<Show when={!isChainCollapsed(chain.key)}>
 												<For each={chain.targets}>
 													{(target, index) => {
-														const rowKey = `${chain.key}:${target.providerID}`;
+														const rowKey = targetRowKey(
+															chain.key,
+															target.providerID,
+															target.modelID,
+														);
 														const moving = () =>
 															Boolean(cursor().grab) &&
 															items()[cursor().index]?.rowKey === rowKey;
@@ -1129,11 +1169,10 @@ export function BalancerPanel(props: {
 																<box id={itemID(`${rowKey}:name`)}>
 																	<text>{`${mark(`${rowKey}:name`)}   ${
 																		index() + 1
-																	}. ${target.providerID} · ${
-																		openId() === rowKey
-																			? target.resolved
-																			: target.name || target.resolved
-																	}${
+																	}. ${target.providerID} · ${targetRowLabel(
+																		target,
+																		openId() === rowKey,
+																	)}${
 																		target.state !== "available"
 																			? ` [${target.state}]`
 																			: ""
@@ -1196,11 +1235,9 @@ export function BalancerPanel(props: {
 					contextMode().mode === "rolling"
 						? ` · ${copy.keep} ${contextMode().keep || copy.builtIn}`
 						: ""
-				} · ${copy.unknownWindowMode} ${
-					unknownWindow().mode === "manual"
-						? copy.unknownWindowManual
-						: copy.unknownWindowBorrow
-				}${
+				} · ${copy.unknownWindowMode} ${unknownWindowModeLabel(
+					unknownWindow().mode,
+				)}${
 					unknownWindow().mode === "manual"
 						? ` · ${copy.unknownWindowSize} ${
 								unknownWindow().value || copy.unset

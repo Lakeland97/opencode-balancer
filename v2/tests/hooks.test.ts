@@ -13,7 +13,16 @@ import {
 	setActiveAccount,
 } from "../core/accounts";
 import { saveChain } from "../core/chains";
-import { readCompactPromptTokens, setModelLimit } from "../core/context";
+import {
+	readCompactPromptTokens,
+	requestBudget,
+	setBuffer,
+	setBufferEnforcement,
+	setContextKeep,
+	setContextMode,
+	setLimit,
+	setModelLimit,
+} from "../core/context";
 import { listEvents } from "../core/events";
 import { setBalancingEnabled } from "../core/priority";
 import { setRebalance, setRebalanceAuto } from "../core/rebalance";
@@ -26,11 +35,13 @@ import {
 	nextRebalanceAt,
 	ontoTarget,
 	registerHooks,
+	wireTrimFor,
 } from "../server/hooks";
+import { clearLog, readLog } from "../server/log";
 import { noteModelUnavailable } from "../server/model-availability";
 import { setInternetProbe } from "../server/reachability";
 import { markRateLimited } from "../server/request-state";
-import { noteSessionTokens } from "../server/route-memory";
+import { noteSessionTokens, servedFor } from "../server/route-memory";
 import { registerBalancerRpc } from "../server/rpc";
 import { usePinFor } from "../server/use-pin";
 import { writeUse, writeUseWithAuthority } from "../server/writes";
@@ -535,6 +546,8 @@ describe("the session's target", () => {
 			{
 				context: 200_000,
 				familyKey: "deepseek-v4.1-flash",
+				modelID: "deepseek-v4.1-flash",
+				package: PACKAGE,
 				providerID: "p1",
 			},
 		]);
@@ -562,10 +575,17 @@ describe("the session's target", () => {
 		expect(usePinFor(db)).toBeUndefined();
 		writeUse(db, { alias: "a", providerID: "p2" });
 		expect(await send("pick-2")).toBe("https://p2.invalid/v1");
-		// One shot: the pick was consumed by that request. The next request
-		// follows the row's own memory (the note p2 wrote when it answered).
-		expect(usePinFor(db)).toBeUndefined();
+		// The pick is row-global and consumed per session: pick-1 is a known
+		// session of this row and has not made its request yet, so the pin stays
+		// so pick-1 moves too. A repeated request from pick-2 still starts on p2.
+		expect(usePinFor(db)?.providerID).toBe("p2");
+		expect(await send("pick-2")).toBe("https://p2.invalid/v1");
 		expect(await send("pick-3")).toBe("https://p2.invalid/v1");
+		// pick-1's next request is the last known session's handover: the pin
+		// clears and later requests follow the row's own memory.
+		expect(await send("pick-1")).toBe("https://p2.invalid/v1");
+		expect(usePinFor(db)).toBeUndefined();
+		expect(await send("pick-1")).toBe("https://p2.invalid/v1");
 	});
 
 	test("the pick is one shot, and a refusal resumes at the true head", async () => {
@@ -793,6 +813,48 @@ describe("a pick the active row cannot serve", () => {
 		expect(usePinFor(db)).toBeUndefined();
 	});
 
+	test("rolling mode serves a 200k target for a measured 250k conversation that it will cut", async () => {
+		const { db, registry } = await setup(
+			[offered("p1", "alpha-1", 1_000_000), offered("p2", "alpha-1", 200_000)],
+			["p1", "p2"],
+		);
+		setContextMode(db, "rolling");
+		writeUse(db, { alias: "a", providerID: "p2" });
+		noteSessionTokens(db, "rolling-pick", 250_000);
+
+		const event = {
+			...request("rolling-pick"),
+			request: new Request("https://balancer.invalid/v1/messages", {
+				body: JSON.stringify({ messages: [], model: "alpha-1" }),
+				headers: { "content-type": "application/json" },
+				method: "POST",
+			}),
+		};
+		await registry["model.request"](event);
+		expect(event.headers.authorization).toBe("Bearer sk-p2");
+		expect(usePinFor(db)).toBeUndefined();
+
+		// The HTTP hook must keep that route too: the measured size is still over
+		// p2's window until the request is cut on the way out.
+		await registry["http.request"](event);
+		expect(event.request.url).toContain("https://p2.invalid/v1");
+		expect(event.request.headers.get("authorization")).toBe("Bearer sk-p2");
+	});
+
+	test("rolling mode keeps an automatic row on its small-window head", async () => {
+		const { db, registry } = await setup(
+			[offered("p2", "alpha-1", 200_000), offered("p1", "alpha-1", 1_000_000)],
+			["p2", "p1"],
+		);
+		setContextMode(db, "rolling");
+		noteSessionTokens(db, "rolling-head", 250_000);
+
+		const event = request("rolling-head");
+		await registry["model.request"](event);
+
+		expect(event.headers.authorization).toBe("Bearer sk-p2");
+	});
+
 	test("a pick whose target the row no longer offers is discarded", async () => {
 		const { db, registry } = await setup(
 			[offered("p1", "alpha-1")],
@@ -853,12 +915,47 @@ describe("a pick the active row cannot serve", () => {
 		);
 		setAccountFreeOnly(db, "p2", "a", true);
 		writeUse(db, { alias: "a", providerID: "p2" });
+		clearLog();
 
 		const event = request("free-only-pick");
 		await registry["model.request"](event);
 
 		expect(event.headers.authorization).toBe("Bearer sk-p1");
 		expect(usePinFor(db)).toBeUndefined();
+		expect(
+			readLog().some((entry) => entry.text.includes("free models only")),
+		).toBe(true);
+	});
+
+	test("a free-only pick serves the provider's free spelling instead of falling back", async () => {
+		const { db, registry } = await setup(
+			[
+				offered("p1", "alpha-1"),
+				offered("p2", "alpha-1"),
+				offered("p2", "alpha-1-free"),
+			],
+			["p1", "p2"],
+		);
+		setAccountFreeOnly(db, "p2", "a", true);
+		writeUse(db, { alias: "a", providerID: "p2" });
+
+		const event = request("free-only-sibling");
+		await registry["model.request"](event);
+
+		expect(event.headers.authorization).toBe("Bearer sk-p2");
+		expect(usePinFor(db)).toBeUndefined();
+		// The recorded row remembers the spelling, so the compaction watcher
+		// refreshes it from the free sibling's window rather than the paid one's.
+		expect(balancerTargetsFor(db, "free-only-sibling")).toEqual([
+			{
+				context: 1_000_000,
+				familyKey: "alpha-1",
+				free: true,
+				modelID: "alpha-1-free",
+				package: PACKAGE,
+				providerID: "p2",
+			},
+		]);
 	});
 
 	test("a pick for a row with no usable target is discarded, not left pending", async () => {
@@ -1141,7 +1238,13 @@ describe("two models in one session", () => {
 		});
 
 		expect(balancerTargetsFor(db, "mixed-kinds")).toEqual([
-			{ context: 200_000, familyKey: "alpha-1", providerID: "p1" },
+			{
+				context: 200_000,
+				familyKey: "alpha-1",
+				modelID: "alpha-1",
+				package: PACKAGE,
+				providerID: "p1",
+			},
 		]);
 	});
 
@@ -1411,6 +1514,37 @@ describe("a balance that has gone stale", () => {
 		}
 	});
 
+	test("a due check restarts routing from the head even when every credential is healthy", async () => {
+		const start = Date.now();
+		const { db, registry } = await twoProviders();
+
+		// p1 heads the order, but a pick moves this row to healthy p2. Without a
+		// periodic restart the served note renews on every answer and the row
+		// stays on p2 forever, until p2 fails.
+		const first = request("healthy-recheck");
+		await registry["model.request"](first);
+		expect(first.headers.authorization).toBe("Bearer sk-1");
+		writeUse(db, { alias: "a", providerID: "p2" });
+		const picked = request("healthy-recheck");
+		await registry["model.request"](picked);
+		expect(picked.headers.authorization).toBe("Bearer sk-2");
+
+		setSystemTime(start + FIVE_HOURS + 60_000);
+		const fetched = stubProbeFetch();
+		try {
+			const event = request("healthy-recheck");
+			await registry["model.request"](event);
+			// No credential is limited, so nothing is probed; the due check still
+			// forgets the sticky note and lets the head of the order serve again.
+			expect(fetched.completions()).toHaveLength(0);
+			expect(event.headers.authorization).toBe("Bearer sk-1");
+			expect(nextRebalanceAt(db)).toBe(start + 2 * FIVE_HOURS + 60_000);
+		} finally {
+			fetched.restore();
+			setSystemTime();
+		}
+	});
+
 	test("a change to the order starts every session over at once", async () => {
 		const start = Date.now();
 		const { registry } = await twoProviders();
@@ -1622,12 +1756,12 @@ describe("a balance that has gone stale", () => {
 
 describe("a refusal the session never sees", () => {
 	/** Two providers offering one model, so a refusal has somewhere to go. */
-	async function offered() {
+	async function offered(context = 200_000) {
 		const db = freshDb();
 		const registry: Record<string, HookCallback> = {};
 		const one = (providerID: string) => ({
 			enabled: true,
-			limit: { context: 200_000, output: 4096 },
+			limit: { context, output: 4096 },
 			modelID: "alpha-1",
 			name: "Alpha One",
 			package: PACKAGE,
@@ -1655,6 +1789,63 @@ describe("a refusal the session never sees", () => {
 		};
 		saveAccount(db, "p1", "a", apiAuth("sk-1"));
 		saveAccount(db, "p2", "a", apiAuth("sk-2"));
+		setBalancingEnabled(db, true);
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { db, registry };
+	}
+
+	/** One provider with several models, or several providers, on chosen accounts. */
+	async function repeated(
+		models: {
+			providerID: string;
+			modelID: string;
+			context: number;
+			name?: string;
+		}[],
+		accounts: {
+			providerID: string;
+			alias: string;
+			key: string;
+			freeOnly?: boolean;
+		}[],
+	) {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		const data = models.map((entry) => ({
+			enabled: true,
+			limit: { context: entry.context, output: 4096 },
+			modelID: entry.modelID,
+			name: entry.name ?? entry.modelID,
+			package: PACKAGE,
+			providerID: entry.providerID,
+			settings: { baseURL: `https://${entry.providerID}.invalid/v1` },
+			type: "chat",
+		}));
+		const ctx = {
+			model: { list: async () => ({ data }) },
+			rpc: {
+				register: async (
+					_definition: unknown,
+					registered: Record<string, unknown>,
+				) => ({
+					...registered,
+					events: { emit: async () => {} },
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		for (const account of accounts) {
+			saveAccount(db, account.providerID, account.alias, apiAuth(account.key));
+			if (account.freeOnly) {
+				setAccountFreeOnly(db, account.providerID, account.alias, true);
+			}
+		}
 		setBalancingEnabled(db, true);
 		invalidateCatalog();
 		await registerHooks({ ctx: ctx as unknown as Context, db });
@@ -1702,6 +1893,24 @@ describe("a refusal the session never sees", () => {
 		}),
 		sessionID,
 	});
+
+	/** The same call carrying a body the test wrote. */
+	const post = (sessionID: string, body: unknown, kind = "primary") => ({
+		...call(sessionID),
+		kind,
+		request: new Request("https://balancer.invalid/v1/messages", {
+			body: JSON.stringify(body),
+			headers: { "content-type": "application/json" },
+			method: "POST",
+		}),
+	});
+
+	const sentMessages = async (request: Request) =>
+		(
+			(await request.clone().json()) as {
+				messages: { content: unknown; role: string }[];
+			}
+		).messages;
 
 	/** Route the call, then answer it with the status given. */
 	async function refuse(
@@ -1791,6 +2000,352 @@ describe("a refusal the session never sees", () => {
 		]);
 		expect(sent.messages[1]?.content).toBe(long("five"));
 		expect(sent.messages[2]?.content).toBe(long("six"));
+	});
+
+	test("rolling mode never wire-trims a primary request", async () => {
+		const { db, registry } = await offered(1_000_000);
+		setContextMode(db, "rolling");
+		setModelLimit(db, "alpha-1", "5k");
+		noteSessionTokens(db, "rolling-primary", 10_000);
+		clearLog();
+		const filler = (label: string) => label + "x".repeat(8_000);
+		const messages = [
+			{ content: filler("one"), role: "user" },
+			{ content: filler("two"), role: "assistant" },
+			{ content: filler("three"), role: "user" },
+			{ content: filler("four"), role: "assistant" },
+			{ content: filler("five"), role: "user" },
+			{ content: filler("six"), role: "assistant" },
+		];
+		const event = post("rolling-primary", { messages, model: "alpha-1" });
+
+		await registry["http.request"](event);
+
+		expect(await sentMessages(event.request)).toEqual(messages);
+		expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+			false,
+		);
+	});
+
+	test("a rolling primary over the wire estimate but under keep is not cut", async () => {
+		const { db, registry } = await offered(1_000_000);
+		setContextMode(db, "rolling");
+		setLimit(db, "250k");
+		setContextKeep(db, "50k");
+		setBufferEnforcement(db, "necessary");
+		noteSessionTokens(db, "under-keep", 40_000);
+		clearLog();
+		// The host charges ten images 1,500 each; the wire JSON counts their
+		// bytes. A body big only in serialized pixels is under the keep.
+		const media = Array.from({ length: 10 }, () => ({
+			media: { data: "A".repeat(120_000), mediaType: "image/png" },
+			type: "media",
+		}));
+		const messages = [
+			{ content: "old question", role: "user" },
+			{ content: "old answer", role: "assistant" },
+			{ content: media, role: "user" },
+		];
+		const event = post("under-keep", { messages, model: "alpha-1" });
+
+		await registry["http.request"](event);
+
+		expect(await sentMessages(event.request)).toEqual(messages);
+		expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+			false,
+		);
+	});
+
+	test("a rolling primary body over the target window is still not wire-trimmed", async () => {
+		const { db, registry } = await offered(1_000);
+		setContextMode(db, "rolling");
+		setModelLimit(db, "alpha-1", "5k");
+		noteSessionTokens(db, "over-window-primary", 1_000);
+		clearLog();
+		const filler = (label: string) => label + "x".repeat(8_000);
+		const messages = [
+			{ content: filler("one"), role: "user" },
+			{ content: filler("two"), role: "assistant" },
+			{ content: filler("three"), role: "user" },
+			{ content: filler("four"), role: "assistant" },
+		];
+		const event = post("over-window-primary", {
+			messages,
+			model: "alpha-1",
+		});
+
+		await registry["http.request"](event);
+
+		expect(await sentMessages(event.request)).toEqual(messages);
+		expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+			false,
+		);
+	});
+
+	test("the live 238,530 to 35,804 class is not wire-trimmed", async () => {
+		const { db, registry } = await offered(327_680);
+		setContextMode(db, "rolling");
+		setLimit(db, "250k");
+		setContextKeep(db, "50k");
+		setBufferEnforcement(db, "necessary");
+		noteSessionTokens(db, "live-class", 238_530);
+		clearLog();
+		const long = (label: string) => label + "x".repeat(300_000);
+		const messages = [
+			{ content: long("one"), role: "user" },
+			{ content: long("two"), role: "assistant" },
+			{ content: long("three"), role: "user" },
+			{ content: long("four"), role: "assistant" },
+			{ content: long("five"), role: "user" },
+			{ content: long("six"), role: "assistant" },
+		];
+		const event = post("live-class", { messages, model: "alpha-1" });
+
+		await registry["http.request"](event);
+
+		expect(await sentMessages(event.request)).toEqual(messages);
+		expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+			false,
+		);
+	});
+
+	test("a 10-image primary is not wire-trimmed in rolling or trim", async () => {
+		const image = () => ({
+			media: { data: "A".repeat(120_000), mediaType: "image/png" },
+			type: "media",
+		});
+		const messages = [
+			{ content: "Be brief.", role: "system" },
+			{ content: "one", role: "user" },
+			{ content: "two", role: "assistant" },
+			{ content: "three", role: "user" },
+			{ content: "four", role: "assistant" },
+			{
+				content: Array.from({ length: 10 }, image),
+				role: "user",
+			},
+		];
+		for (const mode of ["rolling", "trim"] as const) {
+			const { db, registry } = await offered(327_680);
+			setContextMode(db, mode);
+			setLimit(db, "250k");
+			setContextKeep(db, "50k");
+			setBufferEnforcement(db, "necessary");
+			noteSessionTokens(db, `image-${mode}`, 248_924);
+			clearLog();
+			const event = post(`image-${mode}`, { messages, model: "alpha-1" });
+
+			await registry["http.request"](event);
+
+			const sent = await sentMessages(event.request);
+			expect(sent).toHaveLength(6);
+			expect(sent[5]?.content).toEqual(messages[5]?.content);
+			expect(sent[5]?.role).toBe("user");
+			expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+				false,
+			);
+		}
+	});
+
+	test("rolling mode keeps wire trim only as a compaction emergency", async () => {
+		const under = await offered(1_000_000);
+		setContextMode(under.db, "rolling");
+		setModelLimit(under.db, "alpha-1", "5k");
+		clearLog();
+		const filler = (label: string) => label + "x".repeat(8_000);
+		const messages = [
+			{ content: filler("one"), role: "user" },
+			{ content: filler("two"), role: "assistant" },
+			{ content: filler("three"), role: "user" },
+			{ content: filler("four"), role: "assistant" },
+			{ content: filler("five"), role: "user" },
+			{ content: filler("six"), role: "assistant" },
+		];
+		// Over the 5k compaction threshold, under the 1M target window.
+		const underEvent = post(
+			"compaction-under",
+			{ messages, model: "alpha-1" },
+			"compaction",
+		);
+		await under.registry["http.request"](underEvent);
+		expect(await sentMessages(underEvent.request)).toEqual(messages);
+		expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+			false,
+		);
+
+		const over = await offered(10_000);
+		setContextMode(over.db, "rolling");
+		setModelLimit(over.db, "alpha-1", "5k");
+		clearLog();
+		const overMessages = [
+			{ content: filler("one"), role: "user" },
+			{ content: filler("two"), role: "assistant" },
+			{ content: filler("three"), role: "user" },
+			{ content: filler("four"), role: "assistant" },
+			{ content: filler("five"), role: "user" },
+			{ content: filler("six"), role: "assistant" },
+		];
+		const overEvent = post(
+			"compaction-over",
+			{ messages: overMessages, model: "alpha-1" },
+			"compaction",
+		);
+		await over.registry["http.request"](overEvent);
+		const trimmed = await sentMessages(overEvent.request);
+		expect(trimmed.length).toBeLessThan(overMessages.length);
+		expect(readLog()).toHaveLength(1);
+		expect(readLog()[0]?.text).toContain("emergency");
+		expect(readLog()[0]?.text).toContain("10k window");
+	});
+
+	test("wireTrimFor names the one normal wire owner per mode", () => {
+		const db = freshDb();
+		const route = { context: 327_680 } as never;
+		const trim = (kind: string, sessionID = "s1") => {
+			setContextMode(db, "trim");
+			return wireTrimFor({
+				db,
+				familyKey: "alpha-1",
+				kind,
+				route,
+				sessionID,
+			});
+		};
+		setContextMode(db, "rolling");
+		expect(
+			wireTrimFor({
+				db,
+				familyKey: "alpha-1",
+				kind: "primary",
+				route,
+				sessionID: "s1",
+			}),
+		).toBeUndefined();
+		expect(trim("compaction")).toEqual({
+			budget: 327_680,
+			reason: "window",
+		});
+		setContextMode(db, "compact");
+		expect(
+			wireTrimFor({
+				db,
+				familyKey: "alpha-1",
+				kind: "primary",
+				route,
+				sessionID: "s1",
+			}),
+		).toEqual({
+			budget: requestBudget(db, "alpha-1", 327_680),
+			reason: "threshold",
+		});
+	});
+
+	test("trim mode never wire-trims a primary request", async () => {
+		const { db, registry } = await offered(1_000_000);
+		setContextMode(db, "trim");
+		setModelLimit(db, "alpha-1", "5k");
+		noteSessionTokens(db, "trim-primary", 10_000);
+		clearLog();
+		const filler = (label: string) => label + "x".repeat(8_000);
+		const messages = [
+			{ content: filler("one"), role: "user" },
+			{ content: filler("two"), role: "assistant" },
+			{ content: filler("three"), role: "user" },
+			{ content: filler("four"), role: "assistant" },
+			{ content: filler("five"), role: "user" },
+			{ content: filler("six"), role: "assistant" },
+		];
+		const event = post("trim-primary", { messages, model: "alpha-1" });
+
+		await registry["http.request"](event);
+
+		expect(await sentMessages(event.request)).toEqual(messages);
+		expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+			false,
+		);
+	});
+
+	test("a compact failover retry still trims; a rolling retry never does", async () => {
+		const compact = await offered();
+		setModelLimit(compact.db, "alpha-1", "5k");
+		clearLog();
+		const compactFiller = (label: string) => label + "x".repeat(8_000);
+		const compactMessages = [
+			{ content: compactFiller("one"), role: "user" },
+			{ content: compactFiller("two"), role: "assistant" },
+			{ content: compactFiller("three"), role: "user" },
+			{ content: compactFiller("four"), role: "assistant" },
+			{ content: compactFiller("five"), role: "user" },
+			{ content: compactFiller("six"), role: "assistant" },
+		];
+		const compactFetch = stubFetch(answer);
+		try {
+			const event = {
+				...post("compact-retry", {
+					messages: compactMessages,
+					model: "alpha-1",
+				}),
+				response: undefined as Response | undefined,
+			};
+			await compact.registry["model.request"](event);
+			await compact.registry["http.request"](event);
+			event.response = new Response(null, { status: 429 });
+			await compact.registry["http.response"](event);
+			const sent = compactFetch.calls.find(
+				(request) => !request.url.endsWith("/models"),
+			);
+			expect(sent).toBeDefined();
+			const parsed = (await sent?.clone().json()) as {
+				messages: unknown[];
+			};
+			expect(parsed.messages.length).toBeLessThan(compactMessages.length);
+		} finally {
+			compactFetch.restore();
+		}
+
+		const rolling = await offered(327_680);
+		setContextMode(rolling.db, "rolling");
+		setLimit(rolling.db, "250k");
+		setContextKeep(rolling.db, "50k");
+		setBufferEnforcement(rolling.db, "necessary");
+		noteSessionTokens(rolling.db, "rolling-retry", 238_530);
+		clearLog();
+		const long = (label: string) => label + "x".repeat(300_000);
+		const rollingMessages = [
+			{ content: long("one"), role: "user" },
+			{ content: long("two"), role: "assistant" },
+			{ content: long("three"), role: "user" },
+			{ content: long("four"), role: "assistant" },
+			{ content: long("five"), role: "user" },
+			{ content: long("six"), role: "assistant" },
+		];
+		const rollingFetch = stubFetch(answer);
+		try {
+			const event = {
+				...post("rolling-retry", {
+					messages: rollingMessages,
+					model: "alpha-1",
+				}),
+				response: undefined as Response | undefined,
+			};
+			await rolling.registry["model.request"](event);
+			await rolling.registry["http.request"](event);
+			event.response = new Response(null, { status: 429 });
+			await rolling.registry["http.response"](event);
+			const sent = rollingFetch.calls.find(
+				(request) => !request.url.endsWith("/models"),
+			);
+			expect(sent).toBeDefined();
+			const parsed = (await sent?.clone().json()) as {
+				messages: unknown[];
+			};
+			expect(parsed.messages).toEqual(rollingMessages);
+			expect(readLog().some((entry) => entry.text.includes("dropped"))).toBe(
+				false,
+			);
+		} finally {
+			rollingFetch.restore();
+		}
 	});
 
 	test("the retried body names the target's own model id", async () => {
@@ -1893,6 +2448,455 @@ describe("a refusal the session never sees", () => {
 			fetched.restore();
 		}
 	});
+
+	test("a retryable failure on p1/m1 fails over to p1/m2 with the same credential", async () => {
+		const { db, registry } = await repeated(
+			[
+				{ context: 200_000, modelID: "alpha-1", providerID: "p1" },
+				{ context: 1_000_000, modelID: "alpha-2", providerID: "p1" },
+			],
+			[{ alias: "a", key: "sk-1", providerID: "p1" }],
+		);
+		saveChain(db, {
+			familyKey: "alpha-1",
+			label: "Alpha One",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-2",
+					providerID: "p1",
+				},
+			],
+		});
+		invalidateCatalog();
+		const fetched = stubFetch(async (request) => {
+			const body = (await request.clone().json()) as { model?: string };
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+				status: body.model === "alpha-1" ? 503 : 200,
+			});
+		});
+		try {
+			const event = {
+				...call("repeat-failover"),
+				response: undefined as Response | undefined,
+			};
+			await registry["model.request"](event);
+			await registry["http.request"](event);
+			event.response = await fetch(event.request);
+			await registry["http.response"](event);
+
+			expect(event.response?.status).toBe(200);
+			const sent = fetched.calls.filter(
+				(request) => !request.url.endsWith("/models"),
+			);
+			expect(sent).toHaveLength(2);
+			const bodies = await Promise.all(
+				sent.map(
+					async (request) =>
+						((await request.clone().json()) as { model?: string }).model,
+				),
+			);
+			expect(bodies).toEqual(["alpha-1", "alpha-2"]);
+			for (const request of sent) {
+				expect(request.headers.get("authorization")).toBe("Bearer sk-1");
+				expect(request.url).toBe("https://p1.invalid/v1/messages");
+			}
+			expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeUndefined();
+		} finally {
+			fetched.restore();
+		}
+	});
+
+	test("sticky memory keeps p1/m2 after failover", async () => {
+		const { db, registry } = await repeated(
+			[
+				{ context: 200_000, modelID: "alpha-1", providerID: "p1" },
+				{ context: 1_000_000, modelID: "alpha-2", providerID: "p1" },
+			],
+			[{ alias: "a", key: "sk-1", providerID: "p1" }],
+		);
+		saveChain(db, {
+			familyKey: "alpha-1",
+			label: "Alpha One",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-2",
+					providerID: "p1",
+				},
+			],
+		});
+		invalidateCatalog();
+		const fetched = stubFetch(async (request) => {
+			const body = (await request.clone().json()) as { model?: string };
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+				status: body.model === "alpha-1" ? 503 : 200,
+			});
+		});
+		try {
+			const event = {
+				...call("sticky-failover"),
+				response: undefined as Response | undefined,
+			};
+			await registry["model.request"](event);
+			await registry["http.request"](event);
+			event.response = await fetch(event.request);
+			await registry["http.response"](event);
+			expect(event.response?.status).toBe(200);
+
+			const nextBody = async (sessionID: string) => {
+				const next = call(sessionID);
+				await registry["model.request"](next);
+				await registry["http.request"](next);
+				return {
+					event: next,
+					model: ((await next.request.clone().json()) as { model?: string })
+						.model,
+				};
+			};
+
+			const same = await nextBody("sticky-failover");
+			expect(same.model).toBe("alpha-2");
+			expect((same.event as { baseURL?: string }).baseURL).toBe(
+				"https://p1.invalid/v1",
+			);
+			expect(same.event.request.headers.get("authorization")).toBe(
+				"Bearer sk-1",
+			);
+
+			const other = await nextBody("sticky-other-session");
+			expect(other.model).toBe("alpha-2");
+			expect((other.event as { baseURL?: string }).baseURL).toBe(
+				"https://p1.invalid/v1",
+			);
+		} finally {
+			fetched.restore();
+		}
+	});
+
+	test("a use pick on a repeated provider starts at its first target and can fail over to its second", async () => {
+		const { db, registry } = await repeated(
+			[
+				{ context: 200_000, modelID: "alpha-1", providerID: "p1" },
+				{ context: 1_000_000, modelID: "alpha-2", providerID: "p1" },
+			],
+			[{ alias: "a", key: "sk-1", providerID: "p1" }],
+		);
+		saveChain(db, {
+			familyKey: "alpha-1",
+			label: "Alpha One",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-2",
+					providerID: "p1",
+				},
+			],
+		});
+		invalidateCatalog();
+		expect(writeUse(db, { alias: "a", providerID: "p1" }).ok).toBe(true);
+		const fetched = stubFetch(async (request) => {
+			const body = (await request.clone().json()) as { model?: string };
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+				status: body.model === "alpha-1" ? 503 : 200,
+			});
+		});
+		try {
+			const event = {
+				...call("use-repeat"),
+				response: undefined as Response | undefined,
+			};
+			await registry["model.request"](event);
+			await registry["http.request"](event);
+			const firstBody = (await event.request.clone().json()) as {
+				model?: string;
+			};
+			expect(firstBody.model).toBe("alpha-1");
+			event.response = await fetch(event.request);
+			await registry["http.response"](event);
+			expect(event.response?.status).toBe(200);
+
+			const sent = fetched.calls.filter(
+				(request) => !request.url.endsWith("/models"),
+			);
+			expect(sent).toHaveLength(2);
+			const bodies = await Promise.all(
+				sent.map(
+					async (request) =>
+						((await request.clone().json()) as { model?: string }).model,
+				),
+			);
+			expect(bodies).toEqual(["alpha-1", "alpha-2"]);
+			expect(
+				sent.every(
+					(request) => request.headers.get("authorization") === "Bearer sk-1",
+				),
+			).toBe(true);
+			expect(
+				sent.every(
+					(request) => request.url === "https://p1.invalid/v1/messages",
+				),
+			).toBe(true);
+			expect(usePinFor(db)).toBeUndefined();
+
+			const next = call("use-repeat");
+			await registry["model.request"](next);
+			await registry["http.request"](next);
+			const nextBody = (await next.request.clone().json()) as {
+				model?: string;
+			};
+			expect(nextBody.model).toBe("alpha-2");
+		} finally {
+			fetched.restore();
+		}
+	});
+
+	test("a free-only sticky pin matches the free spelling to its paid target", async () => {
+		const { db, registry } = await repeated(
+			[
+				{ context: 1_000_000, modelID: "alpha-1", providerID: "p2" },
+				{ context: 180_000, modelID: "alpha-1-free", providerID: "p2" },
+				{ context: 1_000_000, modelID: "alpha-2", providerID: "p2" },
+				{ context: 180_000, modelID: "alpha-2-free", providerID: "p2" },
+			],
+			[{ alias: "a", freeOnly: true, key: "sk-2", providerID: "p2" }],
+		);
+		saveChain(db, {
+			familyKey: "alpha-1",
+			label: "Alpha One",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p2.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p2",
+				},
+				{
+					baseURL: "https://p2.invalid/v1",
+					modelID: "alpha-2",
+					providerID: "p2",
+				},
+			],
+		});
+		invalidateCatalog();
+		const fetched = stubFetch(async (request) => {
+			const body = (await request.clone().json()) as { model?: string };
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+				status: body.model === "alpha-1-free" ? 503 : 200,
+			});
+		});
+		try {
+			const event = {
+				...call("free-repeat"),
+				response: undefined as Response | undefined,
+			};
+			await registry["model.request"](event);
+			await registry["http.request"](event);
+			const firstBody = (await event.request.clone().json()) as {
+				model?: string;
+			};
+			expect(firstBody.model).toBe("alpha-1-free");
+			event.response = await fetch(event.request);
+			await registry["http.response"](event);
+			expect(event.response?.status).toBe(200);
+
+			const sent = fetched.calls.filter(
+				(request) => !request.url.endsWith("/models"),
+			);
+			expect(sent).toHaveLength(2);
+			const bodies = await Promise.all(
+				sent.map(
+					async (request) =>
+						((await request.clone().json()) as { model?: string }).model,
+				),
+			);
+			expect(bodies).toEqual(["alpha-1-free", "alpha-2-free"]);
+			expect(
+				sent.every(
+					(request) => request.headers.get("authorization") === "Bearer sk-2",
+				),
+			).toBe(true);
+
+			const nextBody = async (sessionID: string) => {
+				const next = call(sessionID);
+				await registry["model.request"](next);
+				await registry["http.request"](next);
+				return {
+					event: next,
+					model: ((await next.request.clone().json()) as { model?: string })
+						.model,
+				};
+			};
+			const same = await nextBody("free-repeat");
+			expect(same.model).toBe("alpha-2-free");
+			expect(same.event.request.headers.get("authorization")).toBe(
+				"Bearer sk-2",
+			);
+			const other = await nextBody("free-other-session");
+			expect(other.model).toBe("alpha-2-free");
+			expect(other.event.request.headers.get("authorization")).toBe(
+				"Bearer sk-2",
+			);
+		} finally {
+			fetched.restore();
+		}
+	});
+
+	test("routed and failed-over session records exact model and package targets", async () => {
+		const single = await repeated(
+			[{ context: 200_000, modelID: "alpha-1", providerID: "p1" }],
+			[{ alias: "a", key: "sk-1", providerID: "p1" }],
+		);
+		const oneEvent = call("record-one");
+		await single.registry["model.request"](oneEvent);
+		const expectedOne = [
+			{
+				context: 200_000,
+				familyKey: "alpha-1",
+				modelID: "alpha-1",
+				package: PACKAGE,
+				providerID: "p1",
+			},
+		];
+		expect(balancerTargetsFor(single.db, "record-one")).toEqual(expectedOne);
+
+		const bothEvent = call("record-both");
+		await single.registry["model.request"](bothEvent);
+		await single.registry["http.request"](bothEvent);
+		expect(balancerTargetsFor(single.db, "record-both")).toEqual(expectedOne);
+
+		const fail = await repeated(
+			[
+				{ context: 200_000, modelID: "alpha-1", providerID: "p1" },
+				{ context: 1_000_000, modelID: "alpha-2", providerID: "p1" },
+			],
+			[{ alias: "a", key: "sk-1", providerID: "p1" }],
+		);
+		saveChain(fail.db, {
+			familyKey: "alpha-1",
+			label: "Alpha One",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-2",
+					providerID: "p1",
+				},
+			],
+		});
+		invalidateCatalog();
+		const fetched = stubFetch(async (request) => {
+			const body = (await request.clone().json()) as { model?: string };
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+				status: body.model === "alpha-1" ? 503 : 200,
+			});
+		});
+		try {
+			const event = {
+				...call("fail-exact"),
+				response: undefined as Response | undefined,
+			};
+			await fail.registry["model.request"](event);
+			await fail.registry["http.request"](event);
+			event.response = await fetch(event.request);
+			await fail.registry["http.response"](event);
+			expect(event.response?.status).toBe(200);
+
+			expect(balancerTargetsFor(fail.db, "fail-exact")).toEqual([
+				{
+					context: 200_000,
+					familyKey: "alpha-1",
+					modelID: "alpha-1",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+				{
+					context: 1_000_000,
+					familyKey: "alpha-1",
+					modelID: "alpha-2",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+			]);
+
+			const next = call("next-exact");
+			await fail.registry["model.request"](next);
+			await fail.registry["http.request"](next);
+			expect(balancerTargetsFor(fail.db, "next-exact")).toEqual([
+				{
+					context: 1_000_000,
+					familyKey: "alpha-1",
+					modelID: "alpha-2",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+			]);
+		} finally {
+			fetched.restore();
+		}
+
+		const trimDb = freshDb();
+		setBuffer(trimDb, "0");
+		setBufferEnforcement(trimDb, "necessary");
+		setContextMode(trimDb, "compact");
+		setModelLimit(trimDb, "chain-row", "50%");
+		setModelLimit(trimDb, "claude-x-anthropic", "100k");
+		setModelLimit(trimDb, "alpha-1-free", "90k");
+		expect(
+			wireTrimFor({
+				db: trimDb,
+				familyKey: "chain-row",
+				kind: "primary",
+				route: {
+					context: 1_000_000,
+					modelID: "claude-x",
+					package: "@opencode/ai/providers/anthropic-compatible",
+				} as never,
+				sessionID: "trim-exact",
+			}),
+		).toEqual({ budget: 100_000, reason: "threshold" });
+		expect(
+			wireTrimFor({
+				db: trimDb,
+				familyKey: "chain-row",
+				kind: "primary",
+				route: {
+					context: 1_000_000,
+					modelID: "alpha-1-free",
+					package: PACKAGE,
+				} as never,
+				sessionID: "trim-free",
+			}),
+		).toEqual({ budget: 90_000, reason: "threshold" });
+	});
 });
 
 describe("a request is always sent to the target's own host", () => {
@@ -1956,5 +2960,379 @@ describe("a request is always sent to the target's own host", () => {
 				url: "https://balancer.invalid/v1/chat/completions",
 			}),
 		).toBe("https://api.saygm.com/v1/chat/completions");
+	});
+});
+
+describe("use toggle", () => {
+	async function twoProviders() {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		const offered = (providerID: string) => ({
+			enabled: true,
+			limit: { context: 200_000, output: 4096 },
+			modelID: "deepseek-v4.1-flash",
+			name: "DeepSeek V4.1 Flash",
+			package: PACKAGE,
+			providerID,
+			settings: { baseURL: `https://${providerID}.invalid/v1` },
+			type: "chat",
+		});
+		const ctx = {
+			model: { list: async () => ({ data: [offered("p1"), offered("p2")] }) },
+			rpc: {
+				register: async (
+					_definition: unknown,
+					registered: Record<string, unknown>,
+				) => ({
+					...registered,
+					events: { emit: async () => {} },
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		saveAccount(db, "p2", "a", apiAuth("sk-2"));
+		setBalancingEnabled(db, true);
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { ctx: ctx as unknown as Context, db, registry };
+	}
+
+	const request = (sessionID: string) => ({
+		agent: "build",
+		headers: {} as Record<string, string>,
+		kind: "chat",
+		model: BALANCER,
+		sessionID,
+	});
+
+	test("activating the same pending credential again returns the next request to the order", async () => {
+		const { db, registry } = await twoProviders();
+		writeUse(db, { alias: "a", providerID: "p2" });
+		expect(usePinFor(db)).toMatchObject({ alias: "a", providerID: "p2" });
+		writeUse(db, { alias: "a", providerID: "p2" });
+		expect(usePinFor(db)).toBeUndefined();
+
+		const event = request("use-toggle");
+		await registry["model.request"](event);
+		expect((event as { baseURL?: string }).baseURL).toBe(
+			"https://p1.invalid/v1",
+		);
+		expect(event.headers.authorization).toBe("Bearer sk-1");
+	});
+});
+
+describe("use pick across concurrent sessions and the active marker", () => {
+	const offered = (providerID: string, modelID = "alpha-1") => ({
+		enabled: true,
+		limit: { context: 1_000_000, output: 4096 },
+		modelID,
+		name: modelID,
+		package: PACKAGE,
+		providerID,
+		settings: { baseURL: `https://${providerID}.invalid/v1` },
+		type: "chat",
+	});
+
+	async function setup() {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [offered("p1"), offered("p2"), offered("p3")],
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		saveAccount(db, "p2", "a", apiAuth("sk-2"));
+		saveAccount(db, "p3", "a", apiAuth("sk-3"));
+		setBalancingEnabled(db, true);
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { db, registry };
+	}
+
+	const send = async (
+		registry: Record<string, HookCallback>,
+		sessionID: string,
+	) => {
+		const event = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "primary",
+			model: { id: "alpha-1", providerID: "balancer" },
+			sessionID,
+		};
+		await registry["model.request"](event);
+		return (event as { baseURL?: string }).baseURL;
+	};
+
+	test("a pick moves every known session of the row and clears only after the last one", async () => {
+		const { db, registry } = await setup();
+		// A and B are both known conversations on this row.
+		expect(await send(registry, "A")).toBe("https://p1.invalid/v1");
+		expect(await send(registry, "B")).toBe("https://p1.invalid/v1");
+		writeUse(db, { alias: "a", providerID: "p3" });
+
+		expect(await send(registry, "A")).toBe("https://p3.invalid/v1");
+		// B has not moved yet: the pin stays for it.
+		expect(usePinFor(db)?.providerID).toBe("p3");
+		// A asking again still starts on the picked target.
+		expect(await send(registry, "A")).toBe("https://p3.invalid/v1");
+		expect(usePinFor(db)?.providerID).toBe("p3");
+		// B's next request consumes the last entry: the pin clears.
+		expect(await send(registry, "B")).toBe("https://p3.invalid/v1");
+		expect(usePinFor(db)).toBeUndefined();
+	});
+
+	test("the last of rapid picks wins and no session flips back and forth", async () => {
+		const { db, registry } = await setup();
+		expect(await send(registry, "A")).toBe("https://p1.invalid/v1");
+		expect(await send(registry, "B")).toBe("https://p1.invalid/v1");
+
+		writeUse(db, { alias: "a", providerID: "p3" });
+		writeUse(db, { alias: "a", providerID: "p2" });
+		writeUse(db, { alias: "a", providerID: "p3" });
+		expect(usePinFor(db)?.providerID).toBe("p3");
+
+		const settled = await Promise.all([
+			send(registry, "A"),
+			send(registry, "B"),
+			send(registry, "A"),
+			send(registry, "B"),
+		]);
+		expect(settled).toEqual([
+			"https://p3.invalid/v1",
+			"https://p3.invalid/v1",
+			"https://p3.invalid/v1",
+			"https://p3.invalid/v1",
+		]);
+		expect(usePinFor(db)).toBeUndefined();
+		// Both sessions keep the picked target on later requests: no flip-flop.
+		expect(await send(registry, "A")).toBe("https://p3.invalid/v1");
+		expect(await send(registry, "B")).toBe("https://p3.invalid/v1");
+	});
+
+	test("a side call never consumes the pick", async () => {
+		const { db, registry } = await setup();
+		writeUse(db, { alias: "a", providerID: "p3" });
+		const side = {
+			agent: "title",
+			headers: {} as Record<string, string>,
+			kind: "title",
+			model: { id: "alpha-1", providerID: "balancer" },
+			sessionID: "side-only",
+		};
+		await registry["model.request"](side);
+		expect(usePinFor(db)?.providerID).toBe("p3");
+	});
+
+	test("the bind-time marker reports the bound target while working and is cleared by answer and idle", async () => {
+		const { db, registry } = await setup();
+		const event = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "primary",
+			model: { id: "alpha-1", providerID: "balancer" },
+			request: new Request("https://balancer.invalid/v1/messages", {
+				body: JSON.stringify({ messages: [], model: "alpha-1" }),
+				headers: { "content-type": "application/json" },
+				method: "POST",
+			}),
+			sessionID: "marker-1",
+		};
+		await registry["model.request"](event);
+		// The bind-time marker is the route the request was just sent to, and the
+		// panel labels it working until something answers (last-bound semantics;
+		// it is not necessarily the last route that answered).
+		expect(servedFor(db, "alpha-1")).toMatchObject({
+			providerID: "p1",
+			working: true,
+		});
+
+		await registry["http.request"](event);
+		expect(servedFor(db, "alpha-1")).toMatchObject({
+			providerID: "p1",
+			working: true,
+		});
+
+		// A non-retryable answer stamps the time and stops the working mark.
+		await registry["http.response"]({
+			agent: "build",
+			kind: "primary",
+			model: { id: "alpha-1", providerID: "balancer" },
+			request: event.request,
+			response: new Response("{}", { status: 200 }),
+			sessionID: "marker-1",
+		});
+		expect(servedFor(db, "alpha-1")).toMatchObject({
+			providerID: "p1",
+			working: false,
+		});
+
+		// A new request marks working again, and a refusal that cannot fail
+		// over idles the marker without moving its clock.
+		const refused = {
+			...event,
+			request: new Request("https://balancer.invalid/v1/messages", {
+				body: JSON.stringify({ messages: [], model: "alpha-1" }),
+				headers: { "content-type": "application/json" },
+				method: "POST",
+			}),
+			sessionID: "marker-1",
+		};
+		await registry["model.request"](refused);
+		expect(servedFor(db, "alpha-1")?.working).toBe(true);
+		await registry["http.request"](refused);
+		await registry["http.response"]({
+			agent: "build",
+			kind: "primary",
+			model: { id: "alpha-1", providerID: "balancer" },
+			request: refused.request,
+			response: new Response("{}", { status: 400 }),
+			sessionID: "marker-1",
+		});
+		expect(servedFor(db, "alpha-1")?.working).toBe(false);
+	});
+
+	test("an aborted failover walk restores the prior marker and stops working", async () => {
+		const { db, registry } = await setup();
+		const original = globalThis.fetch;
+		let calls = 0;
+		// Every failover attempt is refused retryably, so the walk exhausts the
+		// row and gives up (the aborted walk) with the original refusal.
+		globalThis.fetch = (async () => {
+			calls += 1;
+			return new Response("{}", {
+				status: 503,
+				statusText: "Service Unavailable",
+			});
+		}) as unknown as typeof fetch;
+		try {
+			const first = {
+				agent: "build",
+				headers: {} as Record<string, string>,
+				kind: "primary",
+				model: { id: "alpha-1", providerID: "balancer" },
+				request: new Request("https://balancer.invalid/v1/messages", {
+					body: JSON.stringify({ messages: [], model: "alpha-1" }),
+					headers: { "content-type": "application/json" },
+					method: "POST",
+				}),
+				sessionID: "abort-1",
+			};
+			await registry["model.request"](first);
+			await registry["http.request"](first);
+			// The first target is bound: the marker names p1 while working.
+			expect(servedFor(db, "alpha-1")).toMatchObject({
+				providerID: "p1",
+				working: true,
+			});
+
+			// Every other target refuses too: the walk tries them and gives up
+			// with the last refusal, so the marker must return to the original
+			// bound target (p1) and stop claiming to be working.
+			const refuseEvent = {
+				agent: "build",
+				kind: "primary",
+				model: { id: "alpha-1", providerID: "balancer" },
+				request: first.request,
+				response: new Response("{}", {
+					status: 503,
+					statusText: "Service Unavailable",
+				}),
+				sessionID: "abort-1",
+			};
+			await registry["http.response"](refuseEvent);
+			expect(calls).toBeGreaterThan(0);
+			// The event keeps the original refusal (the walk produced no answer).
+			expect(refuseEvent.response.status).toBe(503);
+			expect(servedFor(db, "alpha-1")).toMatchObject({
+				providerID: "p1",
+				working: false,
+			});
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
+	test("concurrent same-row sessions mixing a failing provider do not leave a false working marker", async () => {
+		const { db, registry } = await setup();
+		// p1 refuses (retryable), p2 serves concurrent sessions. After both
+		// sessions settle, no marker claims to be working.
+		const original = globalThis.fetch;
+		globalThis.fetch = (async (input: Request | URL | string) => {
+			const request = input instanceof Request ? input : new Request(input);
+			if (request.headers.get("authorization") === "Bearer sk-1") {
+				return new Response("{}", {
+					status: 503,
+					statusText: "Service Unavailable",
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		try {
+			const make = (sessionID: string) => ({
+				agent: "build",
+				headers: {} as Record<string, string>,
+				kind: "primary",
+				model: { id: "alpha-1", providerID: "balancer" },
+				request: new Request("https://balancer.invalid/v1/messages", {
+					body: JSON.stringify({ messages: [], model: "alpha-1" }),
+					headers: { "content-type": "application/json" },
+					method: "POST",
+				}),
+				sessionID,
+			});
+			const a = make("conc-a");
+			const b = make("conc-b");
+			await registry["model.request"](a);
+			await registry["model.request"](b);
+			await registry["http.request"](a);
+			await registry["http.request"](b);
+			const refusal = {
+				agent: "build",
+				kind: "primary",
+				model: { id: "alpha-1", providerID: "balancer" },
+				request: a.request,
+				response: new Response("{}", {
+					status: 503,
+					statusText: "Service Unavailable",
+				}),
+				sessionID: "conc-a",
+			};
+			await registry["http.response"](refusal);
+			// a failed over to p2 and got a successful replacement.
+			expect(refusal.response.status).toBe(200);
+			await registry["http.response"]({
+				agent: "build",
+				kind: "primary",
+				model: { id: "alpha-1", providerID: "balancer" },
+				request: b.request,
+				response: new Response(JSON.stringify({ ok: true }), {
+					headers: { "content-type": "application/json" },
+					status: 200,
+				}),
+				sessionID: "conc-b",
+			});
+			expect(servedFor(db, "alpha-1")?.working).toBe(false);
+		} finally {
+			globalThis.fetch = original;
+		}
 	});
 });

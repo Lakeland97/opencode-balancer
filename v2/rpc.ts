@@ -18,6 +18,11 @@ function object(
 const empty = object({});
 const pair = object({ alias: str, providerID: str }, ["providerID", "alias"]);
 const result = object({ message: str, ok: bool }, ["ok", "message"]);
+const useResult = object({ message: str, ok: bool, pending: bool }, [
+	"ok",
+	"message",
+	"pending",
+]);
 const chainTarget = object(
 	{
 		/** The connector a window was borrowed from, empty when it was not. */
@@ -151,6 +156,8 @@ export const balancerDefinition = {
 					/** One place up or down. */
 					direction: { enum: ["up", "down"], type: "string" },
 					key: str,
+					/** Names the model when this provider appears more than once. */
+					modelID: str,
 					providerID: str,
 					/** The slot to land on, which is what a drag or a stepper names. */
 					to: num,
@@ -160,7 +167,14 @@ export const balancerDefinition = {
 			output: result,
 		},
 		chainRemove: {
-			input: object({ key: str, providerID: str }, ["key", "providerID"]),
+			input: object(
+				{
+					key: str,
+					modelID: str,
+					providerID: str,
+				},
+				["key", "providerID"],
+			),
 			output: result,
 		},
 		chainReset: {
@@ -384,11 +398,12 @@ export const balancerDefinition = {
 		},
 		unknownWindow: {
 			input: empty,
-			// How windows no connector publishes are resolved: automatic borrowing
-			// from an identically named model, or one manual token size as typed.
+			// How windows no connector publishes are resolved: dynamic consensus
+			// (`auto`), largest, smallest, or a custom token size (`manual`); the
+			// value is the stored custom size as typed.
 			output: object({ mode: str, value: str }, ["mode", "value"]),
 		},
-		use: { input: pair, output: result },
+		use: { input: pair, output: useResult },
 	},
 } satisfies Rpc.PortableDefinition;
 

@@ -23,11 +23,13 @@ import { invalidateCatalog, loadCatalog } from "./connectors";
 import { forgetRoutingMemory } from "./hooks";
 import { recordLog } from "./log";
 import type { WriteResult } from "./settings";
-import { clearUsePin, writeUsePin } from "./use-pin";
+import { clearUsePin, usePinFor, writeUsePin } from "./use-pin";
 
 type Pair = { providerID: string; alias: string };
-/** A chain target is named by its provider alone; a credential pair is not its key. */
-type TargetRef = { providerID: string };
+/** A `use` write's result, with whether the credential is now the pending pick. */
+export type UseWriteResult = WriteResult & { pending: boolean };
+/** A chain target is named by provider and model; a credential pair is not its key. */
+type TargetRef = { providerID: string; modelID?: string };
 
 /**
  * Account writes shared by the RPC handlers and the command parser. The side
@@ -71,11 +73,30 @@ export function writeSetFreeOnly(
 	};
 }
 
-export function writeUse(db: Database, input: Pair): WriteResult {
+export function writeUse(db: Database, input: Pair): UseWriteResult {
 	const { providerID, alias } = input;
 	const account = getAccount(db, providerID, alias);
 	if (!account) {
-		return { message: `No credential ${providerID}/${alias}.`, ok: false };
+		return {
+			message: `No credential ${providerID}/${alias}.`,
+			ok: false,
+			pending: false,
+		};
+	}
+	// Activating the credential that already holds the live pin clears the pick:
+	// `use` is a toggle, and only an exact provider and alias match counts.
+	const pin = usePinFor(db);
+	if (pin?.providerID === account.providerID && pin.alias === account.alias) {
+		clearUsePin(db);
+		recordLog(
+			"config",
+			`cleared pending pick ${account.providerID}/${account.alias}`,
+		);
+		return {
+			message: `Cleared the pending pick for ${account.providerID}/${account.alias}.`,
+			ok: true,
+			pending: false,
+		};
 	}
 	// Picking a credential is how its provider is told to serve with it: the row
 	// moves ahead of that provider's other credentials, and the stored alias
@@ -97,6 +118,7 @@ export function writeUse(db: Database, input: Pair): WriteResult {
 	return {
 		message: `Serving with ${providerID}/${account.alias}.`,
 		ok: true,
+		pending: true,
 	};
 }
 
@@ -118,9 +140,9 @@ export async function writeUseWithAuthority(
 	ctx: Context,
 	db: Database,
 	input: Pair,
-): Promise<WriteResult> {
+): Promise<UseWriteResult> {
 	const use = writeUse(db, input);
-	if (!use.ok) return use;
+	if (!use.ok || !use.pending) return use;
 	const { providerID, alias } = input;
 	// Routing reads the catalogue, and adopting writes a chain, so the list is
 	// read again after each row gains a target.
@@ -161,12 +183,21 @@ export async function writeUseWithAuthority(
 		const held = catalog.families.some((family) =>
 			family.targets.some((target) => target.providerID === providerID),
 		);
-		if (!held) clearUsePin(db);
+		if (!held) {
+			clearUsePin(db);
+			return {
+				message: `${providerID}/${alias} cannot be pending: ${
+					refusal || `${providerID} offers no model this balancer can send.`
+				}`,
+				ok: true,
+				pending: false,
+			};
+		}
 		return {
+			...use,
 			message: refusal
 				? `${use.message} ${refusal}`
 				: `${use.message} ${providerID} offers no model this balancer can send.`,
-			ok: true,
 		};
 	}
 	recordLog("config", `${providerID}/${alias} heads ${adopted.length} rows`);
@@ -254,13 +285,14 @@ export async function writeChainMove(
 	input: TargetRef & { key: string; direction?: "up" | "down"; to?: number },
 ): Promise<WriteResult> {
 	const { key, providerID, to, direction } = input;
+	const modelID = input.modelID?.trim() || undefined;
 	const family = await rowByKey(ctx, db, key);
 	if (!family) return { message: `No row named ${key}.`, ok: false };
 	// A drag names the slot it landed on; the step controls name a direction.
 	const result =
 		typeof to === "number"
-			? shiftTargetTo(db, family, providerID, to)
-			: shiftTarget(db, family, providerID, direction ?? "down");
+			? shiftTargetTo(db, family, providerID, to, modelID)
+			: shiftTarget(db, family, providerID, direction ?? "down", modelID);
 	if (result.ok) forgetRoutingMemory(db);
 	return result;
 }
@@ -271,9 +303,10 @@ export async function writeChainRemove(
 	input: TargetRef & { key: string },
 ): Promise<WriteResult> {
 	const { key, providerID } = input;
+	const modelID = input.modelID?.trim() || undefined;
 	const family = await rowByKey(ctx, db, key);
 	if (!family) return { message: `No row named ${key}.`, ok: false };
-	const result = removeTarget(db, family, providerID);
+	const result = removeTarget(db, family, providerID, modelID);
 	if (result.ok) forgetRoutingMemory(db);
 	return result;
 }

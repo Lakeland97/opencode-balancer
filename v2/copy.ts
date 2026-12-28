@@ -29,7 +29,6 @@ export const copy = {
 	defaultValue: "default",
 	diagnostics: "diagnostics",
 	enforce: "enforce",
-	everyProviderUsed: "every provider is already in this chain",
 	expand: "expand all",
 	free: "free",
 	globalShare: "global",
@@ -45,6 +44,7 @@ export const copy = {
 	necessary: "when necessary",
 	newChain: "new chain",
 	noChains: "No chains.",
+	noProviders: "no providers saved",
 	noReason: "no reason was recorded for this park",
 	notReadYet: "not read yet",
 	open: "Open Balancer",
@@ -60,10 +60,12 @@ export const copy = {
 	title: "Balancer",
 	trim: "trim to limit",
 	unknownWindow: "unpublished window",
-	unknownWindowBorrow: "borrow smallest published",
-	unknownWindowManual: "use one manual size",
+	unknownWindowAuto: "dynamic (auto)",
+	unknownWindowLargest: "borrow largest published",
+	unknownWindowManual: "custom",
 	unknownWindowMode: "unpublished window",
-	unknownWindowSize: "manual size",
+	unknownWindowSize: "custom size",
+	unknownWindowSmallest: "borrow smallest published",
 	unset: "unset",
 	use: "use",
 	values: "values",
@@ -71,3 +73,36 @@ export const copy = {
 } as const;
 
 export type CopyKey = keyof typeof copy;
+
+/** The four stored unknown-window modes, in the order the pickers show them. */
+export type UnknownWindowModeValue = "auto" | "largest" | "smallest" | "manual";
+
+/** Any value as one of the four modes, defaulting to dynamic consensus. */
+export function normalizeUnknownWindowMode(
+	mode: unknown,
+): UnknownWindowModeValue {
+	return mode === "largest" || mode === "smallest" || mode === "manual"
+		? mode
+		: "auto";
+}
+
+/** The label for a stored mode; anything unknown reads as dynamic consensus. */
+export function unknownWindowModeLabel(mode: unknown): string {
+	if (mode === "largest") return copy.unknownWindowLargest;
+	if (mode === "smallest") return copy.unknownWindowSmallest;
+	if (mode === "manual") return copy.unknownWindowManual;
+	return copy.unknownWindowAuto;
+}
+
+/** The four picker options, shared by the GUI and TUI. */
+export function unknownWindowModeOptions(): {
+	label: string;
+	value: UnknownWindowModeValue;
+}[] {
+	return [
+		{ label: copy.unknownWindowAuto, value: "auto" },
+		{ label: copy.unknownWindowLargest, value: "largest" },
+		{ label: copy.unknownWindowSmallest, value: "smallest" },
+		{ label: copy.unknownWindowManual, value: "manual" },
+	];
+}

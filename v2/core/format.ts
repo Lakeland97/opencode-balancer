@@ -25,6 +25,25 @@ export function routeMarkers(input: {
 }
 
 /**
+ * What the `use` control says: a pending credential's control cancels the pick,
+ * and any other control picks it (clearing a parked credential's cooldown).
+ */
+export function useAction(pending: boolean): {
+	label: "use" | "cancel";
+	help: string;
+} {
+	return pending
+		? {
+				help: "cancel the pending pick; the next request follows the order again",
+				label: "cancel",
+			}
+		: {
+				help: "serve this provider with this credential; picking a parked one clears its cooldown",
+				label: "use",
+			};
+}
+
+/**
  * What a parked credential's note says: the refill the endpoint named, then the
  * provider's own words. A park with neither has nothing to say and returns
  * undefined rather than an empty line.

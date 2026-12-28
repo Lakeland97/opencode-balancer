@@ -197,8 +197,8 @@ One block per credential in routing order, two lines each, as Desktop:
 
 1. `[x] Provider / alias · in use|active|limited`. The `[x]` is the enable
    toggle. The markers use the same words and the same precedence as Desktop.
-2. The control line: the parked note on the left, `[x] free`, `[use]`, and the
-   grip `⠿` at the right.
+2. The control line: the parked note on the left, `[x] free`, `[use]` (or
+   `[cancel]` while that credential is pending), and the grip `⠿` at the right.
 
 The note is a disclosure. Enter opens it: the provider's message wraps over as
 many lines as it needs, then `last tried <time>`. Enter again collapses it; one
@@ -219,10 +219,28 @@ Same header and body as Desktop:
 - A chain row: fold control, label, `N · custom|automatic`, the model's own
   `limit` (prompt, empty follows global), and `reset` when the row is stored.
 - A target: index, provider, model, `→ resolved` when substitution applies, and
-  its state when not `available`. A grip reorders. `×` removes.
-- `+ add target` opens a provider select (only providers not already used by
-  the row), then a model select, then `chainAdd`. If every provider is used,
-  show the same `every provider is already in this chain` note instead.
+  its state when not `available`. A target whose state includes `in use`
+  (including `in use, limited`) shows its display name with the full resolved
+  model ID through the shared `targetRowLabel` helper — for example
+  `DeepSeek V4.1 Flash 1214 (deepseek-v4.1-flash-1214)` — in both Desktop and
+  TUI, never only the group/display name; expanded targets still show
+  `target.resolved`, and non-in-use rows keep the compact display name. Targets
+  are keyed by provider and model (`targetRowKey`), so a repeated provider's
+  models stay distinct. A grip reorders that exact target; `×` removes it by
+  provider and model. A `use` pick heads the provider's first target only.
+- `+ add target` opens a provider select with every saved provider (no
+  used-provider filter; the same provider may be chosen again for a different
+  model), then a model select, then `chainAdd`. With no saved providers it shows
+  `copy.noProviders`. A duplicate-target refusal stays visible in the TUI's
+  rendered message banner (the message signal is a visible banner near the title
+  and remains set on refusal) and leaves the row open; success clears the
+  message and expands the row. The Desktop inline add form stays open on a
+  refusal and shows the same message banner (rendered when `state.message` is
+  set and included in the panel version).
+- The served-context lookup (`servedContext`) matches the serving provider and
+  model through `matchingTarget`, so a repeated provider reports the serving
+  model's window rather than the first target's; the Desktop
+  `currentRowContext` uses the same helper.
 
 ### Diagnostics
 
@@ -243,7 +261,8 @@ a cursor; the renderer highlights the item.
 - `Up`/`Down`, `j`/`k`: move the cursor.
 - `PgUp`/`PgDn`, `Home`/`End`: move by a page or to the ends.
 - `Enter`/`Space`: activate the focused item — toggle a switch, open a fold,
-  open a prompt/select, run `use`, remove a target, reset a row.
+  open a prompt/select, run `use` (or clear the pending pick when the control
+  reads `[cancel]`), remove a target, reset a row.
 - `Tab`/`Shift+Tab`: move to the next/previous item without activating.
 - `Left`/`Right`: leave a grip; otherwise no-op. Selects use dialogs.
 - `r`: refresh. `f`: full-screen. `q`: close the panel.
@@ -301,6 +320,7 @@ and side effects align with the panel.
 /balancer rebalance <length>                  set it; positive on, 0 off
 /balancer rebalance default                   clear the stored length, built-in window
 /balancer chain <model> limit <value|default> this model's own limit
+/balancer chain <model> remove|up|down <provider> [model]  optional model names a repeated-provider target
 /balancer create <provider> <model>           register a row for a model
 /balancer log [n]                             recent lines, newest last
 /balancer log clear
@@ -407,7 +427,7 @@ called done.
 | provider markers | text | `list`, `priority` |
 | parked note + `last tried` | Enter disclosure | `errors` |
 | `free` | Enter on `[x] free` | `free on` / `free off` |
-| `use` | Enter on `use` | `use` |
+| `use` | Enter on `use` (`cancel` while pending) | `use` (repeat while pending to clear) |
 | provider reorder | grip grab + arrows | `up` / `down` |
 | models fold | Enter | `chains` |
 | `+ new chain` / `cancel` | Enter; provider+model dialogs | `create <provider> <model>` |
@@ -416,10 +436,10 @@ called done.
 | chain fold | Enter | — |
 | model limit | prompt | `chain <model> limit <value>` / `... default` |
 | `reset` | Enter | `chain <model> reset` |
-| target list, `resolved`, state | text | `chain <model>` |
-| target reorder | grip grab + arrows | `chain <model> up <provider>` / `chain <model> down <provider>` |
-| target remove | Enter on `×` | `chain <model> remove <provider>` |
-| `+ add target` | provider+model dialogs | `chain <model> add <provider> <model>` |
+| target list, in-use full resolved model ID, `resolved`, state | text (shared `targetRowLabel`) | `chain <model>` |
+| target reorder | grip grab + arrows | `chain <model> up <provider> [model]` / `chain <model> down <provider> [model]` |
+| target remove | Enter on `×` | `chain <model> remove <provider> [model]` |
+| `+ add target` | provider+model dialogs (provider may repeat) | `chain <model> add <provider> <model>` |
 | `diagnostics` fold | Enter | `diag` |
 | `refresh` | `r` | `import` for credentials; reads are stateless |
 | log / `clear` | fold, Enter on `clear` | `log [n]` / `log clear` |

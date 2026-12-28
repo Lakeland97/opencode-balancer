@@ -7,6 +7,7 @@ import {
 	formatAttempt,
 	routeMarkers,
 	servingEntry,
+	useAction,
 } from "../core/format";
 import type { Account, InUseEntry } from "../types";
 
@@ -67,6 +68,19 @@ describe("route markers", () => {
 		expect(
 			routeMarkers({ active: false, inUse: false, limited: false }),
 		).toEqual([]);
+	});
+});
+
+describe("use control", () => {
+	test("use control wording toggles with pending", () => {
+		expect(useAction(false)).toEqual({
+			help: "serve this provider with this credential; picking a parked one clears its cooldown",
+			label: "use",
+		});
+		expect(useAction(true)).toEqual({
+			help: "cancel the pending pick; the next request follows the order again",
+			label: "cancel",
+		});
 	});
 });
 

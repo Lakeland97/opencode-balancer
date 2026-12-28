@@ -1,4 +1,13 @@
 import type { Database } from "bun:sqlite";
+import { modelFamily, normalizeModel } from "./models";
+
+/** The wire format automatic rows use when a package is not tagged. */
+const DEFAULT_PACKAGE = "@opencode/ai/providers/openai-compatible";
+
+/** Short name for a wire format, e.g. `anthropic` from its package. */
+function packageTag(pkg: string) {
+	return (pkg.split("/").pop() ?? pkg).replace(/-compatible$/, "");
+}
 
 /**
  * What every balancer model tells the host its window is. The real connector
@@ -62,15 +71,24 @@ export const CONTEXT_KEEP_DEFAULT = 15_000;
 const compactPromptKey = "compact_prompt_tokens";
 /** How windows a connector publishes nothing for are resolved. */
 const unknownWindowModeKey = "unknown_window_mode";
-/** The size manual unknown-window mode applies, as the user typed it. */
+/** The size custom unknown-window mode applies, as the user typed it. */
 const unknownWindowSizeKey = "unknown_window_size";
+/**
+ * A provider whose borrowed window overflowed while it was in use, keyed by the
+ * provider and the normalized model. In `auto` mode that pair then borrows the
+ * smallest published window instead of the consensus one.
+ */
+const unknownWindowFallbackPrefix = "unknown_window_fallback:";
 
 /** Whether a value is a share the balancer would accept from the user. */
-function isValidPercent(percent: number | undefined): percent is number {
+function isValidPercent(
+	percent: number | undefined,
+	allowZero = false,
+): percent is number {
 	return (
 		percent !== undefined &&
 		Number.isFinite(percent) &&
-		percent > 0 &&
+		(allowZero ? percent >= 0 : percent > 0) &&
 		percent <= MAX_PERCENT
 	);
 }
@@ -118,6 +136,7 @@ function writeText(db: Database, key: string, value: string): void {
 function parseSizeOrShare(
 	value: string,
 	subject: string,
+	allowZero = false,
 ):
 	| { ok: true; size: SizeOrShare | undefined }
 	| { ok: false; message: string } {
@@ -127,9 +146,9 @@ function parseSizeOrShare(
 	const share = /^(\d+(?:\.\d+)?)%$/.exec(trimmed);
 	if (share) {
 		const percent = Number(share[1]);
-		if (!isValidPercent(percent)) {
+		if (!isValidPercent(percent, allowZero)) {
 			return {
-				message: `"${value}" is not a share from 1% to ${MAX_PERCENT}%.`,
+				message: `"${value}" is not a share from ${allowZero ? 0 : 1}% to ${MAX_PERCENT}%.`,
 				ok: false,
 			};
 		}
@@ -141,7 +160,7 @@ function parseSizeOrShare(
 		const unit = tokens[2]?.toLowerCase() ?? "k";
 		const scale = unit === "m" ? 1_000_000 : 1_000;
 		const count = Math.round(Number(tokens[1]) * scale);
-		if (count > 0 && count <= DECLARED_CONTEXT) {
+		if ((allowZero ? count >= 0 : count > 0) && count <= DECLARED_CONTEXT) {
 			return { ok: true, size: { tokens: count } };
 		}
 	}
@@ -154,7 +173,10 @@ function parseSizeOrShare(
 
 /** The compaction buffer as the user typed it: a size or a share. */
 export function parseBuffer(value: string) {
-	return parseSizeOrShare(value, "buffer");
+	// `0` is a real choice now that rolling and trim do not send a summary
+	// request, so there is no reserve the buffer has to leave room for. Empty
+	// still means the built-in rule; only zero opts out of a reserve.
+	return parseSizeOrShare(value, "buffer", true);
 }
 
 /** The context limit as the user typed it: a size or a share. */
@@ -171,10 +193,18 @@ export function parseContextKeep(value: string) {
 }
 
 /** A stored value in the form the decision needs; unreadable means unset. */
-function readSpec(db: Database, key: string): SizeOrShare | undefined {
+function readSpec(
+	db: Database,
+	key: string,
+	allowZero = false,
+): SizeOrShare | undefined {
 	const stored = readText(db, key);
 	if (stored === undefined) return undefined;
-	const parsed = parseSizeOrShare(stored, "limit");
+	const parsed = parseSizeOrShare(
+		stored,
+		key === bufferKey ? "buffer" : "limit",
+		allowZero,
+	);
 	return parsed.ok ? parsed.size : undefined;
 }
 
@@ -209,6 +239,41 @@ export function readModelLimitSpec(
 	return readSpec(db, modelLimitKey(familyKey));
 }
 
+/**
+ * A target model's limit: its own row keys first, then the row's limit.
+ *
+ * Automatic rows for non-default packages are keyed `${family}-${tag}` and a
+ * free spelling keeps its `-free` suffix, so a target looks for the package-tag
+ * and free-base spellings before the plain family and finally the row itself.
+ */
+export function readTargetModelLimitSpec(
+	db: Database,
+	familyKey: string,
+	modelID?: string,
+	pkg?: string,
+): SizeOrShare | undefined {
+	if (modelID !== undefined) {
+		const family = modelFamily(normalizeModel(modelID));
+		const freeBase = modelFamily(
+			normalizeModel(modelID.replace(/([-_:])free$/i, "")),
+		);
+		const tag = pkg && pkg !== DEFAULT_PACKAGE ? packageTag(pkg) : undefined;
+		const candidates: string[] = [];
+		if (tag) candidates.push(`${family}-${tag}`);
+		if (tag && freeBase !== family) candidates.push(`${freeBase}-${tag}`);
+		candidates.push(family);
+		if (freeBase !== family) candidates.push(freeBase);
+		const seen = new Set<string>();
+		for (const key of candidates) {
+			if (seen.has(key)) continue;
+			seen.add(key);
+			const spec = readModelLimitSpec(db, key);
+			if (spec !== undefined) return spec;
+		}
+	}
+	return readModelLimitSpec(db, familyKey);
+}
+
 /** An empty value hands the model back to the global limit. */
 export function setModelLimit(
 	db: Database,
@@ -225,7 +290,7 @@ export function readBuffer(db: Database): string | undefined {
 
 /** The stored buffer in the form the decision needs. */
 export function readBufferSpec(db: Database): SizeOrShare | undefined {
-	return readSpec(db, bufferKey);
+	return readSpec(db, bufferKey, true);
 }
 
 /** An empty value restores the built-in rule. Callers validate before storing. */
@@ -312,15 +377,19 @@ export function setContextKeep(db: Database, value: string): void {
 }
 
 /**
- * How windows no connector publishes are answered. `auto` borrows the smallest
- * window an identically named model publishes elsewhere; `manual` applies one
+ * How windows no connector publishes are answered. `auto` borrows the published
+ * window most providers agree on (the smallest such window on a tie);
+ * `largest`/`smallest` borrow that extreme instead; `manual` applies one custom
  * size to every unknown window.
  */
-export type UnknownWindowMode = "auto" | "manual";
+export type UnknownWindowMode = "auto" | "largest" | "smallest" | "manual";
 
-/** Automatic borrowing, unless the user chose one manual size instead. */
+/** Dynamic consensus, unless the user chose a fixed rule or one custom size. */
 export function readUnknownWindowMode(db: Database): UnknownWindowMode {
-	return readText(db, unknownWindowModeKey) === "manual" ? "manual" : "auto";
+	const stored = readText(db, unknownWindowModeKey);
+	return stored === "largest" || stored === "smallest" || stored === "manual"
+		? stored
+		: "auto";
 }
 
 export function setUnknownWindowMode(
@@ -331,7 +400,7 @@ export function setUnknownWindowMode(
 }
 
 /**
- * The manual unknown window as typed: a size only, since a share needs a window
+ * The custom unknown window as typed: a size only, since a share needs a window
  * to be a share of and this value is what stands in for an unknown one.
  */
 export function parseUnknownWindow(value: string) {
@@ -352,18 +421,18 @@ export function parseUnknownWindow(value: string) {
 	};
 }
 
-/** The manual unknown window as a token count, or 0 when it is unset or invalid. */
+/** The custom unknown window as a token count, or 0 when it is unset or invalid. */
 export function unknownWindowTokens(value: string): number {
 	const parsed = parseUnknownWindow(value);
 	return parsed.ok && parsed.size ? parsed.size.tokens : 0;
 }
 
-/** The manual unknown window as typed, or undefined when none is stored. */
+/** The custom unknown window as typed, or undefined when none is stored. */
 export function readUnknownWindowSize(db: Database): string | undefined {
 	return readText(db, unknownWindowSizeKey);
 }
 
-/** The manual unknown window in tokens, or undefined when unset or invalid. */
+/** The custom unknown window in tokens, or undefined when unset or invalid. */
 export function readUnknownWindowTokens(db: Database): number | undefined {
 	const stored = readText(db, unknownWindowSizeKey);
 	if (stored === undefined) return undefined;
@@ -371,9 +440,67 @@ export function readUnknownWindowTokens(db: Database): number | undefined {
 	return parsed.ok && parsed.size ? parsed.size.tokens : undefined;
 }
 
-/** An empty value clears the manual size. Callers validate before storing. */
+/** An empty value clears the custom size. Callers validate before storing. */
 export function setUnknownWindowSize(db: Database, value: string): void {
 	writeText(db, unknownWindowSizeKey, value);
+}
+
+/**
+ * The settings key a learned overflow fallback lives under: one row per provider
+ * and normalized model, so a second spelling of the same model finds it too.
+ */
+function unknownWindowFallbackKey(providerID: string, modelID: string) {
+	return `${unknownWindowFallbackPrefix}${JSON.stringify([
+		providerID,
+		normalizeModel(modelID),
+	])}`;
+}
+
+/** Whether this pair has overflowed on a borrowed window while in auto mode. */
+export function readUnknownWindowFallback(
+	db: Database,
+	providerID: string,
+	modelID: string,
+): boolean {
+	return (
+		readText(db, unknownWindowFallbackKey(providerID, modelID)) !== undefined
+	);
+}
+
+/** Remembers a pair, returning whether the row was newly written. */
+export function writeUnknownWindowFallback(
+	db: Database,
+	providerID: string,
+	modelID: string,
+): boolean {
+	const result = db
+		.query<unknown, [string]>(
+			"INSERT OR IGNORE INTO settings (key, value) VALUES (?, '1')",
+		)
+		.run(unknownWindowFallbackKey(providerID, modelID));
+	return result.changes > 0;
+}
+
+/** Forgets one pair, returning whether a row was removed. */
+export function clearUnknownWindowFallback(
+	db: Database,
+	providerID: string,
+	modelID: string,
+): boolean {
+	const result = db
+		.query<unknown, [string]>("DELETE FROM settings WHERE key = ?")
+		.run(unknownWindowFallbackKey(providerID, modelID));
+	return result.changes > 0;
+}
+
+/** Forgets every learned fallback; mode and custom size are left untouched. */
+export function clearUnknownWindowFallbacks(db: Database): number {
+	const result = db
+		.query<unknown, []>(
+			`DELETE FROM settings WHERE key LIKE '${unknownWindowFallbackPrefix}%'`,
+		)
+		.run();
+	return result.changes;
 }
 
 /**
@@ -545,9 +672,12 @@ export function compactionReserve(input: {
 	const requested =
 		input.buffer === undefined
 			? Math.max(Math.round(input.ceiling / 10), MIN_COMPACT_BUFFER)
-			: Math.max(measure(input.buffer, input.ceiling), MIN_COMPACT_BUFFER);
+			: measure(input.buffer, input.ceiling) <= 0
+				? 0
+				: Math.max(measure(input.buffer, input.ceiling), MIN_COMPACT_BUFFER);
 	// The cap comes last, so a window too small to spare the floor keeps a
-	// quarter rather than a reserve with nothing left behind it.
+	// quarter rather than a reserve with nothing left behind it. An explicit
+	// zero is already zero and stays that way.
 	return Math.min(requested, Math.round(input.ceiling / 4));
 }
 
@@ -656,12 +786,14 @@ export function requestBudget(
 	db: Database,
 	familyKey: string,
 	realContext: number,
+	modelID?: string,
+	pkg?: string,
 ): number {
 	return effectiveThreshold({
 		buffer: readBufferSpec(db),
 		bufferEnforcement: readBufferEnforcement(db),
 		globalLimit: readLimitSpec(db),
-		modelLimit: readModelLimitSpec(db, familyKey),
+		modelLimit: readTargetModelLimitSpec(db, familyKey, modelID, pkg),
 		promptTokens: readCompactPromptTokens(db),
 		realContext,
 	});

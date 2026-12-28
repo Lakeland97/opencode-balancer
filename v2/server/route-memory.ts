@@ -56,6 +56,11 @@ type SessionRow = {
 	at?: number;
 	context?: number;
 	familyKey: string;
+	/** Whether the request was served by the provider's free spelling. */
+	free?: boolean;
+	/** The configured target model, or resolved free spelling. */
+	modelID?: string;
+	package?: string;
 	providerID: string;
 };
 
@@ -285,6 +290,19 @@ export function servedFor(
 	}
 	served.set(familyKey, entry);
 	return entry;
+}
+
+/**
+ * Drop every row's note outright.
+ *
+ * A due `check every` restarts every row from the head of its order. The
+ * previous answer cannot be allowed to pin the row straight back to the target
+ * the check was meant to reconsider, so its note goes with the trails.
+ */
+export function forgetAllServed(db: Database) {
+	for (const entry of servedEntries(db)) {
+		forgetServed(db, entry.familyKey);
+	}
 }
 
 /**
@@ -518,9 +536,13 @@ export function noteSessionRow(
 	const key = `${ROWS_PREFIX}${sessionID}`;
 	const { rows } = storeFor(db);
 	const existing = rows.get(sessionID) ?? readJSON<SessionRow[]>(db, key);
-	const next = (existing ?? []).filter(
-		(entry) => entry.familyKey !== row.familyKey,
-	);
+	const next = (existing ?? []).filter((entry) => {
+		if (entry.familyKey !== row.familyKey) return true;
+		// A legacy row without a model id is replaced by the target that takes
+		// over its family; other models in the same family stay alongside it.
+		if (entry.modelID === undefined) return false;
+		return entry.modelID !== row.modelID;
+	});
 	const entry: SessionRow = { ...row, at };
 	next.push(entry);
 	rows.set(sessionID, next);
@@ -559,8 +581,14 @@ export function sessionRows(
  * A row is the model, not the provider: the same family is served by several
  * connectors with different windows, and each one answers for its own.
  */
-export function sessionWindowKey(providerID: string, familyKey: string) {
-	return `${providerID}\u0000${familyKey}`;
+export function sessionWindowKey(
+	providerID: string,
+	familyKey: string,
+	modelID?: string,
+) {
+	return modelID !== undefined
+		? `${providerID}\u0000${familyKey}\u0000${modelID}`
+		: `${providerID}\u0000${familyKey}`;
 }
 
 /**
