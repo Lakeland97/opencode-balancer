@@ -3,6 +3,22 @@
 Multiple accounts per provider, automatic failover when one is rate limited, and one picker row
 per model family that can be served by any provider you have an account for.
 
+## Feature overview
+
+- **One balancer row per model family.** Exposes virtual `Balancer · …` picker rows and routes each request to the connector best placed to serve it.
+- **Multiple credentials per provider.** Every credential OpenCode holds becomes its own account, with its own enabled/free-only switches, `use` pick, park, markers, refill display, and log lines.
+- **Provider-priority automatic routing.** Every eligible provider appears once in credential order, with its closest candidate; candidate class only orders that provider's own routes.
+- **Custom model chains.** Edit a row to store any ordered list of `(provider, model)` targets, including repeated providers with different models, and `reset` to return to automatic order.
+- **In-request failover.** Retryable refusals are parked and re-sent to the next target in the same call; a session only sees a failure when nothing is left.
+- **Credential-aware failure handling.** Account limits, billing refusals, timeouts, model/plan refusals, lost uplinks, context overflow, and content refusals are classified separately so a healthy credential is not parked for the wrong reason.
+- **Periodic health checks.** On an interval, lazy probes clear limited credentials, and routing restarts from the head of each row.
+- **Live model discovery.** Provider `/models` feeds, declared wire formats, remote polling with backoff, and live provider/config updates without a restart.
+- **Thinking levels.** `low`, `medium`, and `high` on every row, with each target's own ladder folded onto those three levels.
+- **Context control.** Compact, rolling, and trim modes; global, model, and target limits; configurable buffer and enforcement; preserved leading instructions; same-turn replay; and overflow recovery.
+- **Unpublished-window handling.** Dynamic consensus, borrow largest/smallest, or custom size; learned fallbacks when a borrowed window overflows.
+- **Shared control surfaces.** The `/balancer` command and `balancer_command` tool, the source-only Desktop panel, and the terminal panel all read and write the same state.
+- **Persistence and diagnostics.** SQLite-backed settings, accounts, routing memory, learned fallbacks, log, and a diagnostics view.
+
 > [!IMPORTANT]
 > **This fork is the maintained line.** Upstream
 > [`thelioo/opencode-balancer`](https://github.com/thelioo/opencode-balancer) has been dormant
@@ -62,6 +78,60 @@ Families never mix wire formats: a model offered as `anthropic-compatible` gets 
 because routing only rewrites the `model` field and the request shape stays whatever the package
 built.
 
+## Model discovery
+
+The catalogue is built from the providers themselves. Every connected provider's `/models` feed is
+read and its entries become routable models, carrying that provider's URL and each entry's declared
+wire format (`supported_endpoints`, so a `/messages`-only model is not sent to
+`/chat/completions`). A provider with no declared models is still described. The old hardcoded
+catalogue is gone except for one SayGM anchor (`deepseek-v4.1-flash`) used when every plugin fails
+to load.
+
+Providers configured with a key in `opencode.json` join the account sync, and provider/config edits
+are debounced and picked up without a restart; the plugin ignores the echo from its own model
+reload. A re-import does not count as a new credential. A model list that is missing a provider is
+re-read on the next request instead of being cached as "no longer offered."
+
+Remote model lists keep a 10-minute success TTL and keep their declared models. A failed `/models`
+read (including 401/403/404) backs off exponentially per provider — 1, 2, 5, 10, 30, then 60
+minutes — with the failure logged only when the policy state changes, not on every catalogue
+rebuild. Concurrent refreshes coalesce into the one in-flight read, and a source still in backoff
+is skipped.
+
+Model matching folds version punctuation (`claude-fable-5-2` is `claude-fable-5.2`), spacing and
+the `v` in a version, and finds variants from the words typed (`deepseek 4.1` reaches `-flash`,
+`-eco`, `-cloud`); exact ids beat folded matches, ties list their exact ids instead of picking
+one, and one picker row is shared per model family. Free is a target/cost attribute and does not
+split a row, while explicit `paid` stays a separate price marker.
+
+Rows are grouped generically as base families with selectable version and variant groups (`1214`,
+`1017`, `TEE`, `Fast`) from exposed-name containment: the nearest exposed ancestor marks the base,
+a 4–8 digit suffix token is the version, and the remaining tokens are the variants. Only metadata
+folds — free/zero-cost spelling, provider decoration, and a non-price, non-version id suffix
+omitted by the display name; `(free)` never splits a row and is stripped from labels while free
+remains a target and cost attribute. Semantic versions under a shared root (`5.2` vs `5.3`, `4`
+vs `4.1`, or a semantic version and its unversioned base) stay separate and are custom-chain-only;
+build numbers such as `1017` and `1214` keep their build-family fallback, and same-semantic-version
+variants (`5.3` vs `5.3 Fast`) keep normal variant ordering. Automatic rows use provider priority
+as the outer order, as described under [Model chains](#model-chains).
+
+Wire-family grouping treats OpenAI-chat-compatible provider packages, including Deep Infra's, as
+one family; Anthropic, Responses, and Google packages stay separate, and unknown packages require
+an exact match. SayGM's declared base/1017/1214 routes are preserved, and a remote catalogue
+updates each route in place by provider, model, and wire identity, attaching remote free entries
+as free siblings. Chain add-target and add/create/adopt writes merge the host model list with the
+live catalogue's family routes, so declared-only or remote-catalogue providers such as Deep Infra
+offer their models to add.
+
+## Thinking levels
+
+Every balancer row exposes three thinking levels: `low`, `medium`, and `high`, even when targets
+publish no levels. A target's own ladder is folded onto their tail: its highest rung is `high`, the
+next rung is `medium`, and everything earlier is `low`. A target that advertises no levels receives
+none rather than a level it never offered. A session saved under the previous seven-level list has
+to choose one of the three once, because the host validates the level before the balancer is
+consulted.
+
 ## Accounts
 
 Accounts are **not** added by hand. OpenCode is the one place credentials are managed: the balancer
@@ -87,9 +157,21 @@ order the router walks them, and every row carries its own three switches:
 
 `use` tells a provider to serve with that credential: the row moves to the top of that provider's
 rows, and picking a parked row is the retry it was waiting for, so `use` clears that credential's
-cooldown. It is how you test whether a limit has lifted. Activating the same pending credential a
-second time cancels the pending pick: the next request follows the order again, and a cooldown
-already cleared stays cleared. Activating a different credential moves the pick.
+cooldown. It is how you test whether a limit has lifted. The pick is one-shot — the picked
+credential shows `pending`, the next request starts on it, and a refusal resumes from the row's
+true head rather than keeping the failed pick — and it does not reorder providers for other
+models. Activating the same pending credential a second time cancels the pending pick: the next
+request follows the order again, and a cooldown already cleared stays cleared. Activating a
+different credential moves the pick.
+
+The pick is row-global but consumed per session: every known session on the row's family makes
+its next primary request on the picked target, and the pin clears only after all of them have
+consumed it (or on the next `use`, toggle-off, or routing-memory reset). The newest 256 known
+sessions are tracked; the consumed-session set is bounded to 64 entries, and overflow evicts the
+oldest while keeping the pin. A blocked pick is still spent once its session routes, so a pick
+that can never serve does not stay `pending` forever. If the picked provider does not yet hold
+the row, `use` adopts that provider's matching model when one exists in the same wire family and
+reports the refusal otherwise; a provider with no compatible row clears the pending pick.
 
 ## Model chains
 
@@ -109,11 +191,26 @@ build-family fallback. On a paid credential the chosen group's free spelling is 
 paid route; the free-only gate is unchanged. Editing the order — by adding, moving or removing a
 target — stores the list, and from then on the row routes exactly as written until you `reset` it.
 
+Editing works on the row's exact owned targets: the stored targets for a custom row, or the
+automatic row's own group routes. Automatic stand-ins from other candidate classes never claim
+ownership, are never snapshotted by an edit, are never refused as duplicates, and can be added
+explicitly. A `use` pin starts the automatic walk at the pinned provider's candidates first (the
+closest class across that provider's accounts), then continues through the remaining
+provider-priority walk while skipping the provider already tried. Automatic exclusion is checked
+per actual candidate, so an excluded free spelling can fall through to its paid sibling on the same
+credential while a free-only credential skips it.
+
 A target is any model the provider can actually route, so a chain may hold unrelated models. A chain
 may repeat a provider when the models differ (`p1/m1 → p1/m2`); an exact duplicate `(provider, model)`
 in one row is rejected, while the same `(provider, model)` may be used by several rows. Each target
 routes with its own model id, published window and model-limit behavior. Each provider's credentials
 are tried in the order the panel shows them.
+
+Adding a target offers the provider's routable models in the row's wire family, with the host list
+merged with the live catalogue's family routes. A provider that already owns a different model in
+the row can gain another distinct matched target; `use` adopts that matching model for the row when
+the picked provider does not hold it yet, and refuses when the provider has no model in the row's
+wire family.
 
 ```sh
 /balancer chain deepseek-v4.1-flash                        # targets, in the order they are tried
@@ -135,7 +232,9 @@ balancer then points that credential at its provider's own free spelling of the 
 (`deepseek-v4.1-flash` becomes `deepseek-v4.1-flash-free` where the provider offers one) and skips
 that credential when it has none, so the next credential in the order answers instead. A model counts
 as free when it is priced at zero or its id carries a `free` marker; unknown pricing is **not** free.
-A target a free-only credential has no free spelling for reads `unavailable` rather than advertising
+The free and paid tiers of one candidate group remain one provider entry, and a free target of a
+farther variant or lower version never outranks a closer paid candidate group. A target a
+free-only credential has no free spelling for reads `unavailable` rather than advertising
 itself as ready, and a `use` pick that cannot start on its row says why in the log and falls through to
 the next target instead of reverting in silence.
 
@@ -322,7 +421,10 @@ host to summarise it, `rolling` drops the older turns on the way out and keeps o
 more of the conversation than rolling when the limit has room for it. Rolling and trim never ask the
 host to compact and never change the stored history; both cut whole turns at user-message boundaries,
 so tool calls and their results stay together. The panel's context mode select switches between the
-three, and shows the rolling keep only while rolling is selected.
+three, and shows the rolling keep only while rolling is selected. `/balancer mode
+compact|rolling|trim` switches the same mode from the command line. `/balancer keep <value|default>`
+sets the rolling keep — a size in thousands (`15` or `15k`), a size with an `m` suffix, or a share
+of the context limit — and an empty value or `default` restores the 15k default.
 
 Normal rolling and trim cuts happen only when a genuinely new user/agent request starts. Tool
 continuations, assistant continuations, retries, duplicates, compaction re-prepares and other
@@ -398,19 +500,40 @@ declared, published or custom windows never record a fallback.
 A provider failure is intercepted in the `retry` hook, before the session records a cut-off, so the
 conversation only ever sees one when no other target is left. The host classifies each failure
 itself and will not retry a deterministic one — a quota cap is exactly that — so the balancer sets
-the retry decision rather than relying on it.
+the retry decision rather than relying on it. Every attempt is addressed to its own connector, so
+one provider's key can never reach another provider's host, and each credential the walk had to
+skip is recorded with why it was skipped.
 
-Anything unrecognised, arriving without a status, is treated as the account's fault. Providers
-invent a new way to say "this account is spent" every few months, so a keyword list can never be the
-test; a park is bounded and `use` clears it, whereas the opposite guess hands the message to the
-user. Only two shapes are positively rejected, because another account would refuse them in the
-same words:
+The balancer separates the account from the request and the host:
 
-- context overflow, which the compaction watcher handles instead;
-- a content refusal.
+- **Account limits** — spent quota, authentication failures, throttling, overloaded/capacity
+  errors, and billing refusals such as "insufficient credits" park the credential and fail over,
+  even when the host wraps the refusal as `InvalidRequest`. Anything unrecognised arriving without
+  a status is also treated as the account's fault: providers invent a new way to say "this account
+  is spent" every few months, and a bounded park with `use` as an escape is cheaper than handing a
+  healthy failure to the conversation. A plain request rejection carrying a non-retryable status is
+  not charged to the account.
+- **Timeouts** — a slow provider, including a stream the host words as an abort, fails over without
+  parking the credential; only that row's trail moves on. An explicit user abort parks nobody.
+- **Model or plan refusals** — a model the provider will not serve on this plan or request kind
+  marks only that `(provider, model)` pair for 30 minutes and moves the row on; the account stays
+  healthy for every other model. The mark lapses on its own so a changed plan or refreshed
+  catalogue is picked up without a restart.
+- **Connection failures** — a connection that never reaches the endpoint is never charged to the
+  credential. Before parking anyone, the balancer checks the internet through Cloudflare's
+  DNS-over-HTTPS endpoint: with no uplink the host retries the same target; with an uplink the row
+  moves on, the credential is not parked, and the log says so. The probe result is cached briefly
+  per walk so an outage costs one check, not one per target.
+- **Context overflow** — the conversation caused it, so no credential is parked. A borrowed
+  (`assumed`) unpublished window learns the smallest published fallback in automatic mode; the
+  balancer requests one compaction and retries, and if the conversation still overflows or the
+  compaction fails, the failure is handed over with the reason logged.
+- **Content refusals** — a moderation/content-policy rejection goes to the session unchanged,
+  because another account would refuse it in the same words.
 
 The endpoint's own words, and its `retryAfterMs` when it gives one, are what the panel shows and how
-long the account sits out — capped at an hour, so a mis-parsed value cannot strand it.
+long the account sits out — capped at an hour, so a mis-parsed value cannot strand it. If a row has
+nothing left to try, the failure message names what was skipped and why.
 
 ## The log
 
@@ -424,11 +547,19 @@ well, with its reason, so a cut-off in the conversation is always explained here
   the model does not.
 - **Pre-stream failover only.** A retry can hop connectors until the first token arrives; a
   stream already in progress cannot move.
+- **Version families are inferred from exposed names.** Semantic versions under one root stay
+  separate and are custom-chain-only, and numeric YY/DD version rollover is not futureproof.
+- **Free is a capability, not a label.** Unknown pricing never counts as free, and a free-only
+  credential never falls back to a paid route or a paid sibling.
+- **A mid-turn reload is not an automatic boundary.** A plugin reload or session-state eviction
+  can lose the in-memory rolling/trim cut replay boundary; the saved host history is never
+  rewritten.
 
 ## Commands
 
 ```
 /balancer help                        command list
+/balancer gui                         open the Balancer panel
 /balancer status                      balancing state, account totals, rate-limited count
 /balancer errors                      parked credentials, refills and last attempt
 /balancer list [provider]             credentials in tried order, with markers
@@ -439,6 +570,8 @@ well, with its reason, so a cut-off in the conversation is always explained here
 /balancer limit <value|default>       context limit as a size or a share
 /balancer buffer <value|default> [always|necessary]
 /balancer buffer <always|necessary>   when the buffer applies
+/balancer mode compact|rolling|trim   context mode
+/balancer keep <value|default>        rolling-only keep: size or share; default 15k
 /balancer unknown auto|largest|smallest|manual|custom|<value>|default
                                       unpublished-window rule: dynamic consensus, largest/smallest published, or one custom size
 /balancer check on [length] | off | <length> | default
@@ -451,6 +584,7 @@ well, with its reason, so a cut-off in the conversation is always explained here
 /balancer chain <model> limit <value|default>
 /balancer chain <model> reset         hand the row back to automatic provider-priority order
 /balancer create <provider> <model>   start a custom row from one model
+/balancer active <provider>           active credential for a provider
 /balancer log [n] | log clear         recent decisions, or clear the log
 /balancer diag                        store path, counts and settings
 /balancer enable <credential> | disable <credential>
@@ -458,7 +592,8 @@ well, with its reason, so a cut-off in the conversation is always explained here
 /balancer up <credential> | down <credential>
 
 `<credential>` is `<provider>`, meaning every credential that provider has, or `<provider>/<alias>`
-for one of them.
+for one of them. The same verbs are available through the `balancer_command` tool; `rebalance` is
+still accepted as an alias for `check`.
 ```
 
 Balancing defaults to **off**. Run `/balancer on` once accounts exist.
@@ -496,6 +631,18 @@ A terminal session renders the same panel from the `./tui` part (`v2/tui.tsx`). 
 command palette (**Open Balancer**), `ctrl+shift+b`, or `/balancer gui`. The TUI reads and writes
 through the same RPC as Desktop, and commands go through the same shared setters, so switches,
 order, chains, limits and the log are one state with three surfaces.
+
+Both panels show the same operational detail. A credential row puts its name and markers on the
+first line, and its refill or error, `free`, `use`, and reorder grip on the second; the `use`
+control reads `cancel` while a pick is pending. A parked credential's error is a disclosure: `▸`
+opens the provider's full message, wrapped, with `last tried <time>` beneath it, and only one note
+is open at a time. Notes report the serving model, the thinking level actually applied, the last
+answer or error, and whether a request is still working. An open request reads `working` instead of
+letting its elapsed time climb, and elapsed time is measured from the answer rather than the
+request. `+ new chain` becomes `cancel` while its form is open; folding the models section or
+completing the chain drops the draft. A poll compares rows field by field, so unchanged rows keep
+their identity and an open picker is not rebuilt closed, and only signals whose data changed are
+updated.
 
 ## Upstream sync
 
