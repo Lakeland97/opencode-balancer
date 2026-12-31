@@ -1,5 +1,11 @@
 # @thelioo/opencode-balancer
 
+## 0.5.6
+
+### Patch Changes
+
+- a586322: Make `use` adoption read the provider's routable models and rebuild the catalogue once for the whole batch instead of reloading once per chain row, so clicking `use` no longer stalls the balancer on large catalogues.
+
 ## 0.5.5
 
 ### Patch Changes
