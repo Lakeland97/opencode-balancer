@@ -204,6 +204,8 @@ explicitly with `addTarget`.
 
 A `use` pick is a pending pin while its provider can serve: it starts the automatic walk at the
 pinned provider's candidates first, without turning an automatic row into stored route-major order.
+Adopting the picked provider into rows that did not hold it matches its routable models once for
+the whole batch and invalidates the catalogue once afterward, never once per row.
 Automatic rows walk provider/credential priority first with each provider's closest candidate in its
 slot; the old ordering that put candidate classes ahead of providers is superseded. Automatic
 exclusion is checked per actual candidate, so an excluded free spelling falls through to its paid

@@ -545,6 +545,67 @@ describe("use toggle", () => {
 		).toBe(otherPackage);
 	});
 
+	test("authority reads the provider once for a bulk adoption instead of per row", async () => {
+		const db = freshDb();
+		saveAccount(db, "p2", "a", { key: "k3", type: "api" as const });
+		const rows = Array.from({ length: 16 }, (_, index) => ({
+			modelID: `alpha-${index}`,
+			name: `Alpha ${index}`,
+		}));
+		for (const row of rows) {
+			saveChain(db, {
+				familyKey: row.modelID,
+				label: row.name,
+				package: PACKAGE,
+				targets: [
+					{
+						baseURL: "https://p1.invalid/v1",
+						modelID: row.modelID,
+						package: PACKAGE,
+						providerID: "p1",
+					},
+				],
+			});
+		}
+		const data = rows.flatMap((row) =>
+			["p1", "p2"].map((providerID) => ({
+				...offered(providerID),
+				modelID: row.modelID,
+				name: row.name,
+			})),
+		);
+		let modelLists = 0;
+		const bulkCtx = {
+			model: {
+				list: async () => {
+					modelLists += 1;
+					return { data };
+				},
+			},
+			provider: {
+				list: async () => ({
+					data: [
+						{ id: "p1", name: "Provider One" },
+						{ id: "p2", name: "Provider Two" },
+					],
+				}),
+			},
+		} as never;
+
+		const result = await writeUseWithAuthority(bulkCtx, db, {
+			alias: "a",
+			providerID: "p2",
+		});
+		expect(result).toMatchObject({ ok: true, pending: true });
+		expect(modelLists).toBeLessThanOrEqual(4);
+		for (const row of rows) {
+			expect(targetKeys(db, row.modelID)).toEqual([
+				`p1:${row.modelID}`,
+				`p2:${row.modelID}`,
+			]);
+		}
+	});
+
 	test("authority reports cleared when no row holds the provider", async () => {
 		const db = freshDb();
 		saveAccount(db, "p2", "a", { key: "k3", type: "api" as const });

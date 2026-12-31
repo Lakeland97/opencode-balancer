@@ -196,6 +196,7 @@ function store(
 	db: Database,
 	family: ModelFamily,
 	targets: ChainTarget[],
+	invalidate = true,
 ): void {
 	saveChain(db, {
 		familyKey: family.key,
@@ -203,7 +204,92 @@ function store(
 		package: family.package,
 		targets,
 	});
-	invalidateCatalog();
+	if (invalidate) invalidateCatalog();
+}
+
+type AdoptionMatch =
+	| { ok: true; record: RoutableCandidate }
+	| { ok: false; message: string };
+
+function matchAdoptionTarget(
+	familyKey: string,
+	providerID: string,
+	candidates: readonly RoutableCandidate[],
+): AdoptionMatch {
+	if (candidates.length === 0) {
+		return {
+			message: `${providerID} has no routable model to send ${familyKey} to.`,
+			ok: false,
+		};
+	}
+	const match = matchModel(
+		familyKey,
+		candidates.map((model) => ({
+			modelID: model.modelID,
+			name: model.name,
+		})),
+	);
+	// The row's own model on that provider, when it publishes one. There is no
+	// fallback: sorting the provider's ids by length and taking the first
+	// attached whatever happened to be shortest (`openai/o3`, for a real
+	// catalogue) to rows of every shape. A target that names a model the row
+	// does not mean is worse than no target — it routes, succeeds, and answers
+	// as the wrong model. A provider that dropped this exact id may still serve
+	// it under another name, but only a real match says so.
+	const record = match
+		? candidates.find((model) => model.modelID === match.model.modelID)
+		: undefined;
+	if (!record) {
+		return {
+			message: `${providerID} has no model matching ${familyKey}.`,
+			ok: false,
+		};
+	}
+	return { ok: true, record };
+}
+
+function adoptMatchedTarget(
+	db: Database,
+	family: ModelFamily,
+	providerID: string,
+	record: RoutableCandidate,
+	invalidate = true,
+): ActionResult & { adopted?: boolean } {
+	const current = rowTargets(db, family);
+	// Only the matched model being an owned exact target is a refusal: the same
+	// provider may own a different model of this row already (a distinct target
+	// is appended), and a provider that appears only as an automatic stand-in
+	// owns nothing yet.
+	if (
+		current.some(
+			(target) =>
+				target.providerID === providerID && target.modelID === record.modelID,
+		)
+	) {
+		return {
+			message: `${providerID} ${record.modelID} is already a target of ${family.key}.`,
+			ok: true,
+		};
+	}
+	store(
+		db,
+		family,
+		[
+			...current,
+			{
+				baseURL: record.baseURL.replace(/\/+$/, ""),
+				modelID: record.modelID,
+				package: record.package,
+				providerID,
+			},
+		],
+		invalidate,
+	);
+	return {
+		adopted: true,
+		message: `Added ${providerID} ${record.modelID} to ${family.key}.`,
+		ok: true,
+	};
 }
 
 /**
@@ -225,65 +311,56 @@ export async function adoptTarget(
 	providerID: string,
 ): Promise<ActionResult & { adopted?: boolean }> {
 	const candidates = await routableModelsFor(ctx, db, providerID);
-	if (candidates.length === 0) {
-		return {
-			message: `${providerID} has no routable model to send ${family.key} to.`,
-			ok: false,
-		};
-	}
-	const match = matchModel(
-		family.key,
-		candidates.map((model) => ({
-			modelID: model.modelID,
-			name: model.name,
-		})),
-	);
-	// The row's own model on that provider, when it publishes one. There is no
-	// fallback: sorting the provider's ids by length and taking the first
-	// attached whatever happened to be shortest (`openai/o3`, for a real
-	// catalogue) to rows of every shape. A target that names a model the row
-	// does not mean is worse than no target — it routes, succeeds, and answers
-	// as the wrong model. A provider that dropped this exact id may still serve
-	// it under another name, but only a real match says so.
-	const record = match
-		? candidates.find((model) => model.modelID === match.model.modelID)
-		: undefined;
-	if (!record) {
-		return {
-			message: `${providerID} has no model matching ${family.key}.`,
-			ok: false,
-		};
-	}
-	const current = rowTargets(db, family);
-	// Only the matched model being an owned exact target is a refusal: the same
-	// provider may own a different model of this row already (a distinct target
-	// is appended), and a provider that appears only as an automatic stand-in
-	// owns nothing yet.
-	if (
-		current.some(
-			(target) =>
-				target.providerID === providerID && target.modelID === record.modelID,
-		)
-	) {
-		return {
-			message: `${providerID} ${record.modelID} is already a target of ${family.key}.`,
-			ok: true,
-		};
-	}
-	store(db, family, [
-		...current,
-		{
-			baseURL: record.baseURL.replace(/\/+$/, ""),
-			modelID: record.modelID,
-			package: record.package,
+	const match = matchAdoptionTarget(family.key, providerID, candidates);
+	if (!match.ok) return { message: match.message, ok: false };
+	return adoptMatchedTarget(db, family, providerID, match.record);
+}
+
+/**
+ * Adopt one provider across every row that does not hold it yet.
+ *
+ * `use` is one click, so the provider's routable models are matched once and
+ * the catalogue is invalidated once after the batch. Reloading inside each row
+ * turned a click over a full catalogue into a per-row rebuild; every row after
+ * an adoption walked the host model list and rebuilt every family again.
+ */
+export function adoptProviderTargets(
+	db: Database,
+	families: readonly ModelFamily[],
+	providerID: string,
+	candidates: readonly RoutableCandidate[],
+): { adopted: string[]; refusal: string } {
+	const adopted: string[] = [];
+	let refusal = "";
+	let changed = false;
+	for (const family of families) {
+		if (
+			family.key === providerID ||
+			family.targets.some((target) => target.providerID === providerID)
+		) {
+			continue;
+		}
+		const match = matchAdoptionTarget(family.key, providerID, candidates);
+		if (!match.ok) {
+			refusal ||= match.message;
+			continue;
+		}
+		const result = adoptMatchedTarget(
+			db,
+			family,
 			providerID,
-		},
-	]);
-	return {
-		adopted: true,
-		message: `Added ${providerID} ${record.modelID} to ${family.key}.`,
-		ok: true,
-	};
+			match.record,
+			false,
+		);
+		if (result.ok && result.adopted) {
+			adopted.push(family.key);
+			changed = true;
+		} else if (!result.ok) {
+			refusal ||= result.message;
+		}
+	}
+	if (changed) invalidateCatalog();
+	return { adopted, refusal };
 }
 
 /**

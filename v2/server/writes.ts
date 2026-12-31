@@ -11,10 +11,11 @@ import {
 } from "../core/accounts";
 import {
 	addTarget,
-	adoptTarget,
+	adoptProviderTargets,
 	createChain,
 	removeTarget,
 	resetRow,
+	routableModelsFor,
 	rowByKey,
 	shiftTarget,
 	shiftTargetTo,
@@ -168,13 +169,15 @@ export async function writeUseWithAuthority(
 		family.key !== providerID &&
 		family.targets.some((target) => target.providerID === providerID);
 	const adopted = catalog.families.filter(isRow).map((family) => family.key);
-	let refusal = "";
-	for (const family of catalog.families) {
-		if (isRow(family)) continue;
-		const result = await adoptTarget(ctx, db, family, providerID);
-		if (result.ok && result.adopted) adopted.push(family.key);
-		else if (!result.ok) refusal ||= result.message;
-	}
+	const candidates = await routableModelsFor(ctx, db, providerID);
+	const bulk = adoptProviderTargets(
+		db,
+		catalog.families,
+		providerID,
+		candidates,
+	);
+	adopted.push(...bulk.adopted);
+	const refusal = bulk.refusal;
 	if (adopted.length === 0) {
 		// No row names this provider. No request can ever spend the pin written
 		// by `writeUse`, so leaving it would keep the credential reading
