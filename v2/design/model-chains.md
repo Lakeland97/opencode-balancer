@@ -148,7 +148,10 @@ exposed ancestor of a model id, plus the first 4-8 digit version token in the su
 remaining variant tokens. A parenthesized `(latest)` marker is also a rolling build token, not
 provider decoration: it becomes the group's version so a provider can spell the newest build as
 either `1214` or `(latest)`. If a name already carries a numeric build next to `(latest)`, the
-numeric token wins and the marker is dropped from the variant list. A model line's base is an
+numeric token wins and the marker is dropped from the variant list. When a provider's live
+catalogue publishes a rolling `(latest)` name for a model the host declared without it, that
+rolling identity is applied before nodes and groups are built; ordinary display-name updates stay
+in place after grouping. A model line's base is an
 exposed root, or an exposed prefix that has a version-bearing child; every other exposed sequence
 is a selectable version/variant group (`1214`, `1214 TEE`, `1214 Uncensored TEE`, `Fast`,
 `1214 Fast`, `1017`, `(latest)`, `Fast (latest)`). Only metadata folds: `free`/declared `$0`,

@@ -2723,6 +2723,115 @@ describe("remote catalogue overlay", () => {
 		}
 	});
 
+	test("a published rolling latest name moves a declared model into the rolling candidate group", async () => {
+		const db = freshDb();
+		for (const providerID of [
+			"saygm",
+			"opencode",
+			"opencode-go",
+			"vercel",
+			"commandcode",
+		]) {
+			ensureAccount(db, providerID);
+		}
+		const host = [
+			priced("saygm", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+			priced("saygm", "deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017"),
+			priced("saygm", "deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214"),
+			priced("opencode", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1214"),
+			priced(
+				"opencode",
+				"deepseek-v4.1-flash-fast",
+				"DeepSeek V4.1 Flash 1214 Fast",
+			),
+			priced("opencode-go", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1214"),
+			priced(
+				"opencode-go",
+				"deepseek-v4.1-flash-fast",
+				"DeepSeek V4.1 Flash 1214 Fast",
+			),
+			priced("vercel", "deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+			priced(
+				"vercel",
+				"deepseek/deepseek-v4.1-flash-fast",
+				"DeepSeek V4.1 Flash Fast",
+			),
+			priced(
+				"vercel",
+				"deepseek/deepseek-v4.1-flash-1214",
+				"DeepSeek V4.1 Flash 1214",
+			),
+			priced(
+				"vercel",
+				"deepseek/deepseek-v4.1-flash-1214-fast",
+				"DeepSeek V4.1 Flash 1214 Fast",
+			),
+			// The host declares CommandCode without the provider's `(latest)`
+			// spelling; the live catalogue publishes it for the same ids.
+			priced(
+				"commandcode",
+				"deepseek/deepseek-v4.1-flash",
+				"DeepSeek V4.1 Flash",
+			),
+			priced(
+				"commandcode",
+				"deepseek/deepseek-v4.1-flash-fast",
+				"DeepSeek V4.1 Flash Fast",
+			),
+		];
+		await warm(
+			db,
+			{
+				"https://commandcode.invalid/v1": [
+					remoteModel(
+						"deepseek/deepseek-v4.1-flash",
+						1_048_576,
+						"DeepSeek V4.1 Flash (latest)",
+					),
+					remoteModel(
+						"deepseek/deepseek-v4.1-flash-fast",
+						1_048_576,
+						"DeepSeek V4.1 Flash Fast (latest)",
+					),
+					remoteModel(
+						"deepseek/deepseek-v4.1-flash-ultrafast",
+						1_048_576,
+						"DeepSeek V4.1 Flash Ultrafast",
+					),
+				],
+			},
+			["commandcode"],
+		);
+		invalidateCatalog();
+		const catalog = await loadCatalog(
+			hostWith(
+				host
+					.map((model) => model.providerID)
+					.map((providerID) => ({
+						baseURL: `https://${providerID}.invalid/v1`,
+						id: providerID,
+						name: providerID,
+					})),
+				host,
+			),
+			db,
+		);
+		const target = (key: string, providerID: string) =>
+			familyOf(catalog, key)?.targets.find(
+				(route) => route.providerID === providerID,
+			);
+		const keys = catalog.families.map((family) => family.key);
+
+		expect(target("deepseek-v4.1-flash-1214", "commandcode")).toMatchObject({
+			candidateClass: 0,
+			modelID: "deepseek/deepseek-v4.1-flash",
+			name: "DeepSeek V4.1 Flash (latest)",
+		});
+		expect(target("deepseek-v4.1-flash-1017", "commandcode")).toBeUndefined();
+		expect(keys).not.toContain("deepseek-v4.1-flash-latest");
+		expect(keys).not.toContain("deepseek-v4.1-flash-latest-fast");
+	});
+
 	test("a declared provider joins an existing sibling key and ignores a feed-only id", async () => {
 		const db = freshDb();
 		ensureAccount(db, "saygm");

@@ -1734,6 +1734,28 @@ export async function loadCatalog(
 		if (list.length > 0) remoteRecords.set(providerID, list);
 	}
 
+	// A host's declared name can lag the provider's live catalogue. An ordinary
+	// display-name update stays in place after grouping, but a published rolling
+	// `(latest)` marker changes which build/variant group the id belongs to, so
+	// adopt that identity before nodes and groups are built.
+	const publishedByID = new Map<string, CatalogRecord>();
+	for (const list of remoteRecords.values()) {
+		for (const record of list) {
+			publishedByID.set(`${record.providerID}:${record.modelID}`, record);
+		}
+	}
+	for (const declared of declaredRecords) {
+		const published = publishedByID.get(
+			`${declared.providerID}:${declared.modelID}`,
+		);
+		if (!published) continue;
+		if (published.exposed[published.exposed.length - 1] !== "latest") continue;
+		if (sameTokens(published.exposed, declared.exposed)) continue;
+		declared.cleanName = published.cleanName;
+		declared.exposed = published.exposed.slice();
+		declared.nameTokens = published.nameTokens.slice();
+	}
+
 	const allRecords = [...declaredRecords];
 	for (const list of remoteRecords.values()) allRecords.push(...list);
 	const nodes = buildNodeInfos(allRecords);
