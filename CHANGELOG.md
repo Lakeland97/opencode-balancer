@@ -1,5 +1,11 @@
 # @thelioo/opencode-balancer
 
+## 0.5.5
+
+### Patch Changes
+
+- c46ad89: Apply a provider's live published `(latest)` name to a host-declared model before grouping, so the declared id joins the rolling candidate group instead of staying a versionless variant that outranks the plain latest model.
+
 ## 0.5.4
 
 ### Patch Changes
