@@ -1,5 +1,12 @@
 # @thelioo/opencode-balancer
 
+## 0.5.7
+
+### Patch Changes
+
+- ada16e4: Carry a rolling or trim cut forward into every new turn instead of letting the low measured prompt from the trimmed request re-expand the next turn to the full history, so conversations no longer alternate between trimmed and full-context requests and repeatedly lose prompt-cache hits.
+- ada16e4: Send freeform tools to compatible targets as function tools instead of OpenAI Chat `type: "custom"`, so providers such as OrcaRouter accept Code Mode requests rather than refusing them as invalid.
+
 ## 0.5.6
 
 ### Patch Changes
