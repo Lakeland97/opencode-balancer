@@ -13,7 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { estimateMessageTokens } from "../core/rolling";
-import { collapseToolResult, toolResultStubText } from "../core/tool-collapse";
+import {
+	collapseToolResult,
+	findToolCallRequest,
+	toolResultOutputLength,
+	toolResultStubText,
+} from "../core/tool-collapse";
 import {
 	createToolArtifactStore,
 	type SavedToolResult,
@@ -67,17 +72,59 @@ function contentResult(tokens = 20) {
 }
 
 describe("tool-result collapse helper", () => {
-	test("the stub names the path, call, tokens and bytes", () => {
+	test("the stub names the result and request paths, call, tokens and bytes", () => {
 		expect(
 			toolResultStubText({
 				bytes: 4567,
 				callID: "call-1",
 				path: "/tmp/opencode-balancer/tool-results/s/r.json",
+				requestPath: "/tmp/opencode-balancer/tool-results/s/q.request.json",
 				tokens: 1234,
 			}),
 		).toBe(
-			"[balancer] active-turn trim saved this tool result to /tmp/opencode-balancer/tool-results/s/r.json (call call-1, 1234 tokens, 4567 bytes). Read that file before relying on this result.",
+			"[balancer] active-turn trim saved this tool result to /tmp/opencode-balancer/tool-results/s/r.json and its tool call request to /tmp/opencode-balancer/tool-results/s/q.request.json (call call-1, 1234 tokens, 4567 bytes). Read both files before relying on this result.",
 		);
+	});
+
+	test("measures output size and finds the matching call request", () => {
+		expect(toolResultOutputLength(toolMessage(contentResult(3)))).toBe(
+			big(3).length,
+		);
+		expect(
+			toolResultOutputLength(
+				toolMessage({ type: "text", value: "short output" }),
+			),
+		).toBe("short output".length);
+		expect(
+			toolResultOutputLength(toolMessage({ type: "json", value: { a: 1 } })),
+		).toBe(JSON.stringify({ a: 1 }).length);
+		expect(
+			toolResultOutputLength(toolMessage({ type: "file", value: "x" })),
+		).toBeUndefined();
+
+		const request = {
+			content: [
+				{
+					id: "call_7",
+					input: { args: ["--coverage"], command: "bun test" },
+					name: "shell",
+					type: "tool-call",
+				},
+			],
+			id: "a1",
+			role: "assistant",
+		};
+		const result = toolMessage(
+			{ type: "text", value: "ok" },
+			{ callID: "call_7" },
+		);
+		const messages = [request, result];
+		expect(findToolCallRequest(messages, 1, "call_7")).toEqual({
+			message: request,
+			part: request.content[0],
+		});
+		expect(findToolCallRequest(messages, 1, "call_missing")).toBeUndefined();
+		expect(findToolCallRequest(messages, 0, "call_7")).toBeUndefined();
 	});
 
 	test("a content result keeps its envelope and becomes one text stub", () => {
@@ -221,6 +268,50 @@ describe("the tool-result artifact store", () => {
 			tool: "grep",
 			version: 1,
 		});
+	});
+
+	test("a request artifact is a separate file from its response", async () => {
+		const root = tempRoot();
+		const store = createToolArtifactStore({ root });
+		const request = {
+			content: [
+				{
+					id: "call-9",
+					input: { command: "bun test", flags: ["--coverage"] },
+					name: "shell",
+					type: "tool-call",
+				},
+			],
+			id: "a9",
+			role: "assistant",
+		};
+		const result = toolMessage(contentResult(30), {
+			callID: "call-9",
+			messageID: "r9",
+			name: "shell",
+		});
+		const savedRequest = await store.save({
+			callID: "call-9",
+			key: "id:r9",
+			kind: "request",
+			message: request,
+			sessionID: "ses_pair",
+		});
+		const savedResult = await store.save({
+			key: "id:r9",
+			message: result,
+			sessionID: "ses_pair",
+		});
+		if ("error" in savedRequest || "error" in savedResult) {
+			throw new Error("save failed");
+		}
+		expect(savedRequest.path).not.toBe(savedResult.path);
+		expect(savedRequest.path.endsWith(".request.json")).toBe(true);
+		expect(readdirSync(dirname(savedResult.path))).toHaveLength(2);
+		const envelope = JSON.parse(readFileSync(savedRequest.path, "utf8"));
+		expect(envelope.kind).toBe("request");
+		expect(envelope.callID).toBe("call-9");
+		expect(envelope.message).toEqual(request);
 	});
 
 	test("identical payloads resolve to one file", async () => {

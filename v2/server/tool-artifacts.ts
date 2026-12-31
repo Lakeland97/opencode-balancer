@@ -17,12 +17,21 @@ import { estimateMessageTokens, type RollingMessage } from "../core/rolling";
 /** What a successful save returns: payload metadata and the recovery path. */
 export type SavedToolResult = { bytes: number; path: string; tokens: number };
 
+export type ToolArtifactKind = "request" | "result";
+
+export type ToolArtifactInput = {
+	/** The matching tool-call id, required to identify a request artifact. */
+	callID?: string;
+	key: string;
+	kind?: ToolArtifactKind;
+	message: RollingMessage;
+	sessionID: string;
+};
+
 export type ToolArtifactStore = {
-	save(input: {
-		key: string;
-		message: RollingMessage;
-		sessionID: string;
-	}): Promise<SavedToolResult | { error: string }>;
+	/** Deterministic recovery path, available before deciding whether to save. */
+	pathFor(input: ToolArtifactInput): string;
+	save(input: ToolArtifactInput): Promise<SavedToolResult | { error: string }>;
 };
 
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -58,7 +67,11 @@ function payloadMetadata(message: unknown): { bytes: number; tokens: number } {
 	};
 }
 
-function envelopeFields(message: RollingMessage): {
+function envelopeFields(
+	message: RollingMessage,
+	kind: ToolArtifactKind,
+	callID: string | undefined,
+): {
 	callID: string;
 	messageID: string;
 	tool: string;
@@ -66,7 +79,20 @@ function envelopeFields(message: RollingMessage): {
 	const record = isObjectRecord(message) ? message : {};
 	const messageID = typeof record.id === "string" ? record.id : "";
 	const content = Array.isArray(record.content) ? record.content : [];
-	const part = isObjectRecord(content[0]) ? content[0] : {};
+	let part: Record<string, unknown> = {};
+	if (kind === "request") {
+		part =
+			content.find(
+				(entry): entry is Record<string, unknown> =>
+					isObjectRecord(entry) &&
+					entry.type === "tool-call" &&
+					typeof entry.id === "string" &&
+					entry.id !== "" &&
+					(callID === undefined || entry.id === callID),
+			) ?? {};
+	} else {
+		part = isObjectRecord(content[0]) ? content[0] : {};
+	}
 	return {
 		callID: typeof part.id === "string" ? part.id : "",
 		messageID,
@@ -74,9 +100,31 @@ function envelopeFields(message: RollingMessage): {
 	};
 }
 
+function artifactFileName(input: ToolArtifactInput): string {
+	const serialized = JSON.stringify(input.message) ?? "null";
+	const kind = input.kind ?? "result";
+	if (kind === "request") {
+		const digest = sha256Hex(
+			`${input.key}\u0000${input.callID ?? ""}\u0000${sha256Hex(serialized)}`,
+		).slice(0, 32);
+		return `${digest}.request.json`;
+	}
+	return `${sha256Hex(`${input.key}\u0000${sha256Hex(serialized)}`).slice(0, 32)}.json`;
+}
+
+function sessionDirFor(root: string, sessionID: string): string {
+	return join(root, sha256Hex(sessionID).slice(0, 32));
+}
+
 function validExistingEnvelope(
 	raw: string,
-	expected: { key: string; messageID: string; sessionID: string },
+	expected: {
+		callID?: string;
+		key: string;
+		kind: ToolArtifactKind;
+		messageID: string;
+		sessionID: string;
+	},
 ): { bytes: number; tokens: number } | undefined {
 	let envelope: unknown;
 	try {
@@ -89,6 +137,14 @@ function validExistingEnvelope(
 	if (envelope.sessionID !== expected.sessionID) return undefined;
 	if (envelope.key !== expected.key) return undefined;
 	if (envelope.messageID !== expected.messageID) return undefined;
+	if (expected.kind === "request") {
+		if (envelope.kind !== "request") return undefined;
+		if (expected.callID !== undefined && envelope.callID !== expected.callID) {
+			return undefined;
+		}
+	} else if (envelope.kind !== undefined) {
+		return undefined;
+	}
 	if (!isObjectRecord(envelope.message)) return undefined;
 	let recomputed: { bytes: number; tokens: number };
 	try {
@@ -180,11 +236,18 @@ export function createToolArtifactStore(options?: {
 	};
 
 	return {
+		pathFor(input) {
+			return join(
+				sessionDirFor(root, input.sessionID),
+				artifactFileName(input),
+			);
+		},
 		async save(input) {
 			const savedAt = now();
 			await maybeSweep(savedAt);
 
-			const sessionDir = join(root, sha256Hex(input.sessionID).slice(0, 32));
+			const kind = input.kind ?? "result";
+			const sessionDir = sessionDirFor(root, input.sessionID);
 			try {
 				await mkdir(sessionDir, { mode: 0o700, recursive: true });
 			} catch (error) {
@@ -196,10 +259,10 @@ export function createToolArtifactStore(options?: {
 				// Best effort on an existing directory; a failed chmod does not fail.
 			}
 
-			const serialized = JSON.stringify(input.message) ?? "null";
 			const { bytes, tokens } = payloadMetadata(input.message);
-			const fileName = `${sha256Hex(`${input.key}\u0000${sha256Hex(serialized)}`).slice(0, 32)}.json`;
+			const fileName = artifactFileName(input);
 			const finalPath = join(sessionDir, fileName);
+			const fields = envelopeFields(input.message, kind, input.callID);
 
 			let existing: string | undefined;
 			try {
@@ -210,9 +273,11 @@ export function createToolArtifactStore(options?: {
 				}
 			}
 			if (existing !== undefined) {
-				const fields = envelopeFields(input.message);
 				const valid = validExistingEnvelope(existing, {
+					callID:
+						kind === "request" ? (input.callID ?? fields.callID) : undefined,
 					key: input.key,
+					kind,
 					messageID: fields.messageID,
 					sessionID: input.sessionID,
 				});
@@ -220,7 +285,6 @@ export function createToolArtifactStore(options?: {
 				return { bytes: valid.bytes, path: finalPath, tokens: valid.tokens };
 			}
 
-			const fields = envelopeFields(input.message);
 			const envelope = {
 				bytes,
 				callID: fields.callID,
@@ -232,6 +296,7 @@ export function createToolArtifactStore(options?: {
 				sessionID: input.sessionID,
 				tool: fields.tool,
 				version: 1,
+				...(kind === "request" ? { kind: "request" } : {}),
 			};
 			const tempPath = join(
 				sessionDir,

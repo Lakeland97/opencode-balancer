@@ -465,10 +465,14 @@ active turn (an active-context match for that prompt anchors it; synthetic/contr
 do) and keeping the active turn whole. If that active turn alone would exceed the hard window, it
 is left whole with one cannot-fit log. With **tool-result collapse** on (`/balancer collapse on|off`,
 which requires active-turn trim), removed tool-result payloads are first written atomically to
-recoverable per-session temp files under the OS temp directory (owner-only modes, 7-day retention)
-and the outgoing request keeps the assistant call, call id and tool-result envelope with a compact
-stub naming the file path and payload metadata; only `role:"tool"` results are collapsed, write
-failures leave the payload whole, and normal user-boundary cuts never collapse or create files.
+recoverable per-session temp files under the OS temp directory (owner-only modes, 7-day retention),
+and the matching assistant tool-call request is saved in a separate companion file beside each
+response so a reviewer can verify the arguments (for example a test command and its flags) as well
+as the output. The outgoing request keeps the assistant call, call id and tool-result envelope with
+a compact stub naming both file paths and payload metadata; only `role:"tool"` results are
+collapsed, results whose stub or file paths are not shorter than the output they would replace are
+left whole, write failures leave the payload whole, and normal user-boundary cuts never collapse or
+create files.
 Both switches default off, are ignored in compact mode, and are shown in the panel, TUI, commands and
 RPC. A replayed continuation applies saved stubs and only collapses newly appended results when the
 request again exceeds the recorded threshold or hard window.

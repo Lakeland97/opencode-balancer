@@ -20,6 +20,7 @@ import type {
 	RollingMessage,
 } from "../core/rolling";
 import {
+	estimateMessageTokens,
 	estimateOverheadTokens,
 	estimateRequestTokens,
 	isInstructionMessage,
@@ -30,7 +31,12 @@ import {
 	rollMessages,
 	trimMessages,
 } from "../core/rolling";
-import { collapseToolResult, toolResultStubText } from "../core/tool-collapse";
+import {
+	collapseToolResult,
+	findToolCallRequest,
+	toolResultOutputLength,
+	toolResultStubText,
+} from "../core/tool-collapse";
 import { BALANCER_PROVIDER_ID } from "./connectors";
 import type { SessionTarget } from "./hooks";
 import {
@@ -479,6 +485,8 @@ function findActiveTurnAnchor(
 	return undefined;
 }
 
+type CollapsedToolResult = { path: string; requestPath?: string; stub: string };
+
 type TurnState = {
 	key?: string;
 	turnToken?: string;
@@ -488,7 +496,7 @@ type TurnState = {
 	/** Derived/raw replay keys for the kept turn only; never the instruction prefix. */
 	keptKeys?: string[];
 	/** Saved active-turn tool-result stubs keyed by replay key. */
-	collapsed?: Map<string, { path: string; stub: string }>;
+	collapsed?: Map<string, CollapsedToolResult>;
 	/** The full-request token target the active-turn collapse loop aimed at. */
 	cutCollapseTarget?: number;
 	cutThreshold?: number;
@@ -499,7 +507,7 @@ type TurnState = {
 
 type CutFitted<M extends RollingMessage> = {
 	messages: M[];
-	collapsed?: Map<string, { path: string; stub: string }>;
+	collapsed?: Map<string, CollapsedToolResult>;
 	cutCollapseTarget?: number;
 };
 
@@ -781,7 +789,7 @@ export function createRollingHook(input: {
 	};
 	type CollapseOutcome<M extends RollingMessage> = {
 		messages: M[];
-		collapsed: Map<string, { path: string; stub: string }>;
+		collapsed: Map<string, CollapsedToolResult>;
 		added: number;
 		changed: boolean;
 		savedTokens: number;
@@ -791,7 +799,9 @@ export function createRollingHook(input: {
 	/**
 	 * Collapse the oldest collapsible tool results after the active anchor until
 	 * the full request estimate reaches `target`. Already-collapsed keys are
-	 * skipped; the first artifact failure logs once and stops the attempt.
+	 * skipped; a result is left whole unless its call request can be saved beside
+	 * it and the stub is shorter than the output it replaces. The first artifact
+	 * failure logs once and stops the attempt.
 	 */
 	const collapseActiveResults = async <M extends RollingMessage>(args: {
 		event: RollingContextEvent<M>;
@@ -799,7 +809,7 @@ export function createRollingHook(input: {
 		familyKey: string;
 		messages: readonly M[];
 		target: number;
-		collapsed?: Map<string, { path: string; stub: string }>;
+		collapsed?: Map<string, CollapsedToolResult>;
 	}): Promise<CollapseOutcome<M>> => {
 		const messages = args.messages.slice();
 		const collapsed = new Map(args.collapsed ?? []);
@@ -825,8 +835,63 @@ export function createRollingHook(input: {
 			if (collapsed.has(key)) continue;
 			// Validate the message shape before writing anything to disk.
 			if (collapseToolResult(message, "") === undefined) continue;
+			const outputLength = toolResultOutputLength(message);
+			if (outputLength === undefined) continue;
+			const part = Array.isArray(message.content)
+				? (message.content[0] as { id?: unknown } | undefined)
+				: undefined;
+			const callID = typeof part?.id === "string" ? part.id : "";
+			const request = findToolCallRequest(messages, index, callID);
+			// Without its question the answer is not worth archiving; keep both.
+			if (!request) continue;
+			const requestPath = artifacts.pathFor({
+				callID,
+				key,
+				kind: "request",
+				message: request.message,
+				sessionID: args.event.sessionID,
+			});
+			const resultPath = artifacts.pathFor({
+				key,
+				kind: "result",
+				message,
+				sessionID: args.event.sessionID,
+			});
+			// A reference no shorter than the output grows the request; never trim it.
+			if (
+				resultPath.length >= outputLength ||
+				requestPath.length >= outputLength
+			) {
+				continue;
+			}
+			const bytes = Buffer.byteLength(JSON.stringify(message) ?? "null");
+			const tokens = estimateMessageTokens(message);
+			const preview = toolResultStubText({
+				bytes,
+				callID,
+				path: resultPath,
+				requestPath,
+				tokens,
+			});
+			if (preview.length >= outputLength) continue;
+			const savedRequest = await artifacts.save({
+				callID,
+				key,
+				kind: "request",
+				message: request.message,
+				sessionID: args.event.sessionID,
+			});
+			if ("error" in savedRequest) {
+				error = savedRequest.error;
+				input.recordLog(
+					"compact",
+					`${args.familyKey}: active turn tool-result collapse failed (${savedRequest.error}); that result was left intact`,
+				);
+				break;
+			}
 			const saved = await artifacts.save({
 				key,
+				kind: "result",
 				message,
 				sessionID: args.event.sessionID,
 			});
@@ -838,20 +903,22 @@ export function createRollingHook(input: {
 				);
 				break;
 			}
-			const part = Array.isArray(message.content)
-				? (message.content[0] as { id?: unknown } | undefined)
-				: undefined;
-			const callID = typeof part?.id === "string" ? part.id : "";
 			const stub = toolResultStubText({
 				bytes: saved.bytes,
 				callID,
 				path: saved.path,
+				requestPath: savedRequest.path,
 				tokens: saved.tokens,
 			});
+			if (stub.length >= outputLength) continue;
 			const replacement = collapseToolResult(message, stub);
 			if (!replacement) continue;
 			messages[index] = replacement as M;
-			collapsed.set(key, { path: saved.path, stub });
+			collapsed.set(key, {
+				path: saved.path,
+				requestPath: savedRequest.path,
+				stub,
+			});
 			added += 1;
 			savedTokens += saved.tokens;
 			full = estimateRequestTokens({
@@ -1063,7 +1130,7 @@ export function createRollingHook(input: {
 		const anchorWorkingIndex = anchorIndex - dropped;
 		if (anchorWorkingIndex < lead) return false;
 		let finalMessages: M[] = working;
-		let collapseMap: Map<string, { path: string; stub: string }> | undefined;
+		let collapseMap: Map<string, CollapsedToolResult> | undefined;
 		let collapseTarget: number | undefined;
 		let collapsedCount = 0;
 		let collapseSavedTokens = 0;

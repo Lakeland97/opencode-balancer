@@ -953,6 +953,19 @@ function fileCount(dir: string): number {
 	);
 }
 
+function stubPaths(stub: string): { path: string; requestPath: string } {
+	const resultPrefix = "saved this tool result to ";
+	const requestMarker = " and its tool call request to ";
+	const callMarker = " (call ";
+	const start = stub.indexOf(resultPrefix) + resultPrefix.length;
+	const middle = stub.indexOf(requestMarker);
+	const end = stub.indexOf(callMarker);
+	return {
+		path: stub.slice(start, middle),
+		requestPath: stub.slice(middle + requestMarker.length, end),
+	};
+}
+
 afterEach(() => {
 	for (const root of artifactRoots.splice(0)) {
 		rmSync(root, { force: true, recursive: true });
@@ -2466,9 +2479,9 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 		expect(event.messages[1]).toEqual(call1Snapshot);
 		expect(event.messages[3]).toEqual(call2Snapshot);
 
-		for (const [index, callID, messageID, original] of [
-			[2, "t1", "r1", original1],
-			[4, "t2", "r2", original2],
+		for (const [index, callID, messageID, original, request] of [
+			[2, "t1", "r1", original1, call1],
+			[4, "t2", "r2", original2, call2],
 		] as const) {
 			const collapsed = event.messages[index] as {
 				content: {
@@ -2490,22 +2503,24 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 			const stub = part?.result.value as string;
 			expect(typeof stub).toBe("string");
 			expect(stub).toContain(root);
-			const path = stub.slice(
-				stub.indexOf("saved this tool result to ") +
-					"saved this tool result to ".length,
-				stub.indexOf(" (call "),
-			);
-			const envelope = JSON.parse(readFileSync(path, "utf8"));
+			const paths = stubPaths(stub);
+			const envelope = JSON.parse(readFileSync(paths.path, "utf8"));
 			expect(envelope.message).toEqual(original);
+			const requestEnvelope = JSON.parse(
+				readFileSync(paths.requestPath, "utf8"),
+			);
+			expect(requestEnvelope.kind).toBe("request");
+			expect(requestEnvelope.message).toEqual(request);
+			expect(requestEnvelope.callID).toBe(callID);
 		}
-		expect(fileCount(root)).toBe(2);
+		expect(fileCount(root)).toBe(4);
 		expect(
 			estimateRequestTokens({
 				messages: event.messages,
 				system: event.system,
 				tools: event.tools,
 			}),
-		).toBeLessThanOrEqual(200);
+		).toBeLessThanOrEqual(300);
 		expect(logs).toHaveLength(1);
 		expect(logs[0]).toContain("collapsed 2");
 		expect(logs[0]).toContain("200");
@@ -2710,7 +2725,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 			expect(logs).toHaveLength(2);
 			expect(logs[1]).toContain("active turn replay reached");
 			expect(logs[1]).toContain("collapsed 1");
-			expect(fileCount(root)).toBe(2);
+			expect(fileCount(root)).toBe(4);
 		}
 	});
 
@@ -2851,6 +2866,29 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 		expect(fileCount(root)).toBe(0);
 	});
 
+	test("a result shorter than its artifact paths is never trimmed", async () => {
+		const db = rollingDb("0.2", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const call = agenticCall("c1", "t1");
+		const tiny = agenticResult("r1", "t1", 5);
+		const messages = [sized("user", 220, "u1"), call, tiny];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(JSON.stringify(event.messages)).not.toContain(
+			"saved this tool result",
+		);
+		expect(fileCount(root)).toBe(0);
+		expect(logs).toEqual([]);
+	});
+
 	test("collapse on with active-turn trim off is inert", async () => {
 		const db = rollingDb("0.2", "0.05");
 		contextStore.setToolResultCollapse(db, true);
@@ -2918,7 +2956,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 		}[];
 		const firstStub = firstParts[0]?.result.value;
 		expect(typeof firstStub).toBe("string");
-		expect(fileCount(root)).toBe(1);
+		expect(fileCount(root)).toBe(2);
 		expect(logs).toHaveLength(1);
 
 		const retry = contextEvent(structuredClone(messages));
@@ -2928,7 +2966,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 			result: { value: unknown };
 		}[];
 		expect(retryParts[0]?.result.value).toBe(firstStub);
-		expect(fileCount(root)).toBe(1);
+		expect(fileCount(root)).toBe(2);
 		expect(logs).toHaveLength(1);
 		// Stored history was never mutated in place.
 		expect(messages).toEqual(snapshot);
@@ -2949,11 +2987,8 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 		const firstStub = (
 			first.messages[2]?.content as { result: { value: string } }[]
 		)[0]?.result.value as string;
-		const firstPath = firstStub.slice(
-			firstStub.indexOf("saved this tool result to ") +
-				"saved this tool result to ".length,
-			firstStub.indexOf(" (call "),
-		);
+		const firstPath = stubPaths(firstStub).path;
+		const firstRequestPath = stubPaths(firstStub).requestPath;
 		const firstMtime = statSync(firstPath).mtimeMs;
 
 		const call2 = agenticCall("c2", "t2");
@@ -2978,24 +3013,24 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 		)[0]?.result.value;
 		expect(replayedStub).toBe(firstStub);
 		expect(statSync(firstPath).mtimeMs).toBe(firstMtime);
+		expect(statSync(firstRequestPath).mtimeMs).toBeLessThanOrEqual(
+			statSync(firstPath).mtimeMs,
+		);
 		const secondStub = (
 			second.messages[4]?.content as { result: { value: string } }[]
 		)[0]?.result.value as string;
 		expect(secondStub).toContain(root);
-		const secondPath = secondStub.slice(
-			secondStub.indexOf("saved this tool result to ") +
-				"saved this tool result to ".length,
-			secondStub.indexOf(" (call "),
-		);
-		expect(secondPath).not.toBe(firstPath);
-		expect(fileCount(root)).toBe(2);
+		const secondPaths = stubPaths(secondStub);
+		expect(secondPaths.path).not.toBe(firstPath);
+		expect(secondPaths.requestPath).not.toBe(firstRequestPath);
+		expect(fileCount(root)).toBe(4);
 		expect(
 			estimateRequestTokens({
 				messages: second.messages,
 				system: second.system,
 				tools: second.tools,
 			}),
-		).toBeLessThanOrEqual(250);
+		).toBeLessThanOrEqual(300);
 		expect(logs).toHaveLength(2);
 		expect(logs[1]).toContain("collapsed 1");
 		expect(logs[1]).not.toContain(root);
@@ -3040,7 +3075,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 				?.result.value,
 		).toBe(firstStub);
 		expect(second.messages[4]).toEqual(small);
-		expect(fileCount(root)).toBe(1);
+		expect(fileCount(root)).toBe(2);
 		expect(logs).toHaveLength(1);
 	});
 
@@ -3059,7 +3094,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 		const firstStub = (
 			first.messages[2]?.content as { result: { value: string } }[]
 		)[0]?.result.value;
-		expect(fileCount(root)).toBe(1);
+		expect(fileCount(root)).toBe(2);
 		expect(logs).toHaveLength(1);
 
 		contextStore.setToolResultCollapse(db, false);
@@ -3079,7 +3114,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 				?.result.value,
 		).toBe(firstStub);
 		expect(second.messages[4]).toEqual(huge);
-		expect(fileCount(root)).toBe(1);
+		expect(fileCount(root)).toBe(2);
 		expect(logs).toHaveLength(1);
 	});
 
@@ -3160,7 +3195,7 @@ describe("active-turn pruning with the mid-turn switch on", () => {
 			continuation.messages[2]?.content as { result: { value: string } }[]
 		)[0]?.result.value as string;
 		expect(stub).toContain(root);
-		expect(fileCount(root)).toBe(1);
+		expect(fileCount(root)).toBe(2);
 		expect(logs).toHaveLength(2);
 		expect(logs[1]).toContain("collapsed 1");
 		expect(logs[1]).not.toContain(root);
