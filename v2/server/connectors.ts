@@ -657,8 +657,10 @@ function buildNodeInfos(records: CatalogRecord[]) {
 		(left, right) => left.tokens.length - right.tokens.length,
 	);
 	for (const node of ordered) {
+		// A rolling `(latest)` child aliases a build of the family it sits in;
+		// it must not promote a versionless variant node into a separate base.
 		const versionedChild = node.children.some((child) =>
-			child.tokens.slice(node.tokens.length).some(isBuildToken),
+			child.tokens.slice(node.tokens.length).some(isVersionToken),
 		);
 		node.isBase = node.parent === undefined || versionedChild;
 		if (node.isBase) {
@@ -1168,6 +1170,18 @@ function rollingAliasesNumeric(
 	);
 }
 
+type CandidateGroup = {
+	cls: number;
+	group: Group;
+	/**
+	 * Providers whose rolling `latest` candidate was ruled out by the build
+	 * ceiling are also skipped for versionless non-base fallbacks; their
+	 * unpinned sibling must not turn an older pinned chain into a different
+	 * variant (for example `ultrafast`).
+	 */
+	skipProviders?: ReadonlySet<string>;
+};
+
 /**
  * Candidate groups ordered by closeness. Rolling `latest` groups stand in for
  * the newest numeric build when their variant matches (or differ only by
@@ -1177,7 +1191,7 @@ function rollingAliasesNumeric(
 function candidateGroupsFor(
 	group: Group,
 	siblings: readonly Group[],
-): Array<{ cls: number; group: Group }> {
+): CandidateGroup[] {
 	const compatible = siblings.filter(
 		(candidate) => candidate !== group && semanticCompatible(group, candidate),
 	);
@@ -1190,7 +1204,7 @@ function candidateGroupsFor(
 	const sameVariants = (candidate: Group) =>
 		sameTokens(candidate.variantTokens, group.variantTokens);
 	if (group.isBase) {
-		const result: Array<{ cls: number; group: Group }> = [{ cls: 0, group }];
+		const result: CandidateGroup[] = [{ cls: 0, group }];
 		const rollingBase = rolling
 			.filter((candidate) => candidate.variantTokens.length === 0)
 			.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
@@ -1224,7 +1238,7 @@ function candidateGroupsFor(
 			),
 			...rollingEffective.filter(sameVariants),
 		].sort((left, right) => left.groupStem.localeCompare(right.groupStem));
-		const result: Array<{ cls: number; group: Group }> = [
+		const result: CandidateGroup[] = [
 			{ cls: 0, group },
 			...exactEquivalents.map((candidate) => ({ cls: 0, group: candidate })),
 		];
@@ -1296,6 +1310,14 @@ function candidateGroupsFor(
 				if (count !== 0) return count;
 				return left.groupStem.localeCompare(right.groupStem);
 			});
+		let skipProviders: ReadonlySet<string> | undefined;
+		if (!aliasesNewest && rolling.length > 0) {
+			const excluded = new Set<string>();
+			for (const candidate of rolling) {
+				for (const route of candidate.routes) excluded.add(route.providerID);
+			}
+			if (excluded.size > 0) skipProviders = excluded;
+		}
 		for (const [cls, list] of [
 			[1, class1],
 			[2, class2],
@@ -1303,7 +1325,15 @@ function candidateGroupsFor(
 			[4, class4],
 			[5, class5],
 		] as const) {
-			for (const candidate of list) result.push({ cls, group: candidate });
+			for (const candidate of list) {
+				result.push({
+					cls,
+					group: candidate,
+					...(skipProviders && (cls === 3 || cls === 5)
+						? { skipProviders }
+						: {}),
+				});
+			}
 		}
 		for (const candidate of bases) result.push({ cls: 9, group: candidate });
 		return result;
@@ -1321,7 +1351,7 @@ function candidateGroupsFor(
 	const rollingExact = rolling
 		.filter(sameVariants)
 		.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
-	const result: Array<{ cls: number; group: Group }> = [
+	const result: CandidateGroup[] = [
 		{ cls: 0, group },
 		...rollingExact.map((candidate) => ({ cls: 0, group: candidate })),
 	];
@@ -1380,6 +1410,7 @@ function candidateRoutesFor(
 	for (const entry of ordered) {
 		const selected = new Set<string>();
 		for (const route of entry.group.routes) {
+			if (entry.skipProviders?.has(route.providerID)) continue;
 			if (seen.has(route.providerID)) continue;
 			selected.add(route.providerID);
 			candidates.push({ ...route, candidateClass: entry.cls });

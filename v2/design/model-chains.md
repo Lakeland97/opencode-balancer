@@ -172,8 +172,11 @@ family, and same-semantic-version variants (`5.3` vs `5.3 Fast`) keep normal var
 Rolling `latest` groups are matched as the newest numeric build in that sibling family: a chain for
 `1214` treats a provider's variant-less `(latest)` model as the same build and variant, ahead of
 `(latest) Fast`, and a `(latest)` row reciprocally treats the newest numeric same-variant build as
-equivalent. A chain capped at an older build (`1017` when `1214` exists) excludes the newer rolling
-alias, while a base row accepts a variant-less rolling alias as its class 1 stand-in. When a newest numeric group with the same variants exists, the rolling model stays in the sibling
+equivalent. A rolling `(latest)` child never promotes a versionless variant node into a separate
+base family, so `Fast (latest)` remains variant `Fast` under the shared base. A chain capped at an
+older build (`1017` when `1214` exists) excludes the newer rolling alias and does not fall through
+to that provider's unrelated versionless non-base variants, while a base row accepts a variant-less
+rolling alias as its class 1 stand-in. When a newest numeric group with the same variants exists, the rolling model stays in the sibling
 candidate pool rather than appearing as a duplicate picker row; when no numeric build exists,
 `latest` is its own visible rolling version and still matches its own variants. On a
 paid credential the same candidate group's free sibling ranks before its paid route; the same group's

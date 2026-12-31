@@ -2343,6 +2343,50 @@ describe("provider-standalone automatic rows", () => {
 		).toBe(false);
 	});
 
+	test("rolling variants stay in the shared base family and do not fall through to a different variant", async () => {
+		const db = freshDb();
+		for (const providerID of ["p-shared", "p-latest"]) {
+			ensureAccount(db, providerID);
+		}
+		const catalog = await loadCatalog(
+			ctxWith([
+				priced("p-shared", "nova-flash", "Nova Flash"),
+				priced("p-shared", "nova-flash-fast", "Nova Flash Fast"),
+				priced("p-shared", "nova-flash-1017", "Nova Flash 1017"),
+				priced("p-shared", "nova-flash-1017-fast", "Nova Flash 1017 Fast"),
+				priced("p-shared", "nova-flash-1214", "Nova Flash 1214"),
+				priced("p-shared", "nova-flash-1214-fast", "Nova Flash 1214 Fast"),
+				priced("p-latest", "nova-flash", "Nova Flash (latest)"),
+				priced("p-latest", "nova-flash-fast", "Nova Flash Fast (latest)"),
+				priced("p-latest", "nova-flash-ultrafast", "Nova Flash Ultrafast"),
+			]),
+			db,
+		);
+		const target = (key: string, providerID: string) =>
+			familyOf(catalog, key)?.targets.find(
+				(route) => route.providerID === providerID,
+			);
+		const keys = catalog.families.map((family) => family.key);
+
+		expect(target("nova-flash-1214", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash",
+		});
+		expect(target("nova-flash-1214-fast", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash-fast",
+		});
+		expect(target("nova-flash-fast", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash-fast",
+		});
+		expect(target("nova-flash-1017", "p-latest")).toBeUndefined();
+		expect(target("nova-flash-1017-fast", "p-latest")).toBeUndefined();
+		expect(keys).not.toContain("nova-flash-fast-latest");
+		expect(keys).not.toContain("nova-flash-latest-fast");
+		expect(keys).toContain("nova-flash-ultrafast");
+	});
+
 	test("a latest-only family keeps its rolling row visible and pairs variants", async () => {
 		const db = freshDb();
 		for (const providerID of ["p-latest", "p-alt", "p-base"]) {
