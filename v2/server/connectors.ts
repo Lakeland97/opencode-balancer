@@ -517,6 +517,33 @@ function isVersionToken(token: string | undefined): boolean {
 	return token !== undefined && /^\d{4,8}$/.test(token);
 }
 
+/**
+ * A provider's rolling build marker. Unlike a numeric build, `latest` has no
+ * numeric ceiling of its own; candidate matching lets it stand in for the
+ * newest numeric build in the same exposed family.
+ */
+function isRollingToken(token: string | undefined): boolean {
+	return token === "latest";
+}
+
+function isBuildToken(token: string | undefined): boolean {
+	return isVersionToken(token) || isRollingToken(token);
+}
+
+function exposedTokens(
+	namespaced: boolean,
+	idTokens: readonly string[],
+	nameTokens: readonly string[],
+): string[] {
+	if (!namespaced && isSubsequence(idTokens, nameTokens)) {
+		return nameTokens.slice();
+	}
+	const rolling =
+		nameTokens[nameTokens.length - 1] === "latest" &&
+		idTokens[idTokens.length - 1] !== "latest";
+	return rolling ? [...idTokens, "latest"] : idTokens.slice();
+}
+
 function isSubsequence(
 	needle: readonly string[],
 	haystack: readonly string[],
@@ -546,7 +573,9 @@ function cleanDisplay(
 	idTokens: readonly string[],
 ): { cleanName: string; tokens: string[] } {
 	let text = rawName
-		.replace(/\([^)]*\)/g, " ")
+		.replace(/\(([^)]*)\)/g, (_match, inner: string) =>
+			tokenize(inner).includes("latest") ? ` (${inner}) ` : " ",
+		)
 		.replace(/\s+/g, " ")
 		.trim();
 	while (/(?:^|[\s._:-])free$/i.test(text)) {
@@ -570,11 +599,16 @@ function cleanDisplay(
 		lead += 1;
 	}
 	let tail = perWord.length;
-	while (
-		tail > lead &&
-		perWord[tail - 1]!.length > 0 &&
-		perWord[tail - 1]!.every((token) => decoration.has(token))
-	) {
+	while (tail > lead) {
+		const word = perWord[tail - 1]!;
+		const rollingMarker = word.length === 1 && isRollingToken(word[0]);
+		if (
+			rollingMarker ||
+			word.length === 0 ||
+			!word.every((token) => decoration.has(token))
+		) {
+			break;
+		}
 		tail -= 1;
 	}
 	const remaining = words.slice(lead, tail);
@@ -624,7 +658,7 @@ function buildNodeInfos(records: CatalogRecord[]) {
 	);
 	for (const node of ordered) {
 		const versionedChild = node.children.some((child) =>
-			child.tokens.slice(node.tokens.length).some(isVersionToken),
+			child.tokens.slice(node.tokens.length).some(isBuildToken),
 		);
 		node.isBase = node.parent === undefined || versionedChild;
 		if (node.isBase) {
@@ -639,10 +673,16 @@ function buildNodeInfos(records: CatalogRecord[]) {
 		const parent = node.parent;
 		if (!parent) continue;
 		const increment = node.tokens.slice(parent.tokens.length);
-		const versionIndex = increment.findIndex(isVersionToken);
+		// A numeric build wins over a redundant `(latest)` marker, and the marker
+		// never becomes a variant token.
+		const numericIndex = increment.findIndex(isVersionToken);
+		const versionIndex =
+			numericIndex >= 0 ? numericIndex : increment.findIndex(isRollingToken);
 		const versionToken =
 			versionIndex >= 0 ? increment[versionIndex] : undefined;
-		const added = increment.filter((_, index) => index !== versionIndex);
+		const added = increment.filter(
+			(token, index) => index !== versionIndex && !isRollingToken(token),
+		);
 		const version = versionToken ?? parent.info.version;
 		const variantTokens = [...parent.info.variantTokens, ...added];
 		const familyRoot = parent.info.familyRoot.slice();
@@ -670,7 +710,7 @@ function recordNodeInfo(
 	if (!node.isBase && node.parent) {
 		const parent = node.parent;
 		const suffix = node.tokens.slice(parent.tokens.length);
-		const versioned = suffix.some(isVersionToken);
+		const versioned = suffix.some(isBuildToken);
 		const priced = suffix.some((token) => token === "paid" || token === "free");
 		if (
 			suffix.length > 0 &&
@@ -899,6 +939,10 @@ function selectVariantLabel(
 		...(group.version ? [group.version] : []),
 		...group.variantTokens,
 	];
+	const suffixOrders = [
+		suffixTokens,
+		...(group.version ? [[...group.variantTokens, group.version]] : []),
+	];
 	const nonNumericMarker =
 		group.version === undefined &&
 		group.variantTokens.length > 0 &&
@@ -913,11 +957,15 @@ function selectVariantLabel(
 	}
 	const ranked = group.records
 		.map((record, index) => {
-			const suffix = suffixDisplayFromName(
-				record.cleanName,
-				group.familyRoot,
-				suffixTokens,
-			);
+			let suffix: string | undefined;
+			for (const order of suffixOrders) {
+				suffix = suffixDisplayFromName(
+					record.cleanName,
+					group.familyRoot,
+					order,
+				);
+				if (suffix !== undefined) break;
+			}
 			return { index, record, suffix };
 		})
 		.filter(
@@ -1066,48 +1114,143 @@ function semanticCompatible(selected: Group, candidate: Group): boolean {
 	return candidateTokens.length === 0;
 }
 
+function isRolling(version: string | undefined): boolean {
+	return version !== undefined && isRollingToken(version);
+}
+
+function numericBuildValue(group: Group): number | undefined {
+	if (group.version === undefined || isRolling(group.version)) return undefined;
+	return versionValue(group.version);
+}
+
+/**
+ * The newest numeric build in a sibling family, ignoring rolling `latest`
+ * aliases. A rolling group has no value of its own, so it inherits this newest
+ * value when comparing against numeric builds.
+ */
+function newestNumericBuild(
+	selected: Group,
+	compatible: readonly Group[],
+): number | undefined {
+	let newest = numericBuildValue(selected);
+	for (const candidate of compatible) {
+		if (candidate.isBase) continue;
+		const value = numericBuildValue(candidate);
+		if (value !== undefined && (newest === undefined || value > newest)) {
+			newest = value;
+		}
+	}
+	return newest;
+}
+
+/**
+ * Whether a rolling group is only an alias for an explicit newest-build group
+ * with the same variants. Such a duplicate row stays in the sibling pool for
+ * matching but is not offered as a second picker entry.
+ */
+function rollingAliasesNumeric(
+	group: Group,
+	siblings: readonly Group[],
+): boolean {
+	if (group.isBase || !isRolling(group.version)) return false;
+	const compatible = siblings.filter(
+		(candidate) => candidate !== group && semanticCompatible(group, candidate),
+	);
+	const newest = newestNumericBuild(group, compatible);
+	if (newest === undefined) return false;
+	return compatible.some(
+		(candidate) =>
+			!candidate.isBase &&
+			candidate.version !== undefined &&
+			!isRolling(candidate.version) &&
+			versionValue(candidate.version) === newest &&
+			sameTokens(candidate.variantTokens, group.variantTokens),
+	);
+}
+
+/**
+ * Candidate groups ordered by closeness. Rolling `latest` groups stand in for
+ * the newest numeric build when their variant matches (or differ only by
+ * variant): both sides of the comparison use that equivalence, while a chain
+ * capped at an older numeric build does not accept a newer `latest` alias.
+ */
 function candidateGroupsFor(
 	group: Group,
 	siblings: readonly Group[],
 ): Array<{ cls: number; group: Group }> {
-	if (group.isBase) return [{ cls: 0, group }];
 	const compatible = siblings.filter(
 		(candidate) => candidate !== group && semanticCompatible(group, candidate),
 	);
-	const result: Array<{ cls: number; group: Group }> = [{ cls: 0, group }];
 	const bases = compatible
 		.filter((candidate) => candidate.isBase)
 		.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
+	const rolling = compatible.filter(
+		(candidate) => !candidate.isBase && isRolling(candidate.version),
+	);
+	const sameVariants = (candidate: Group) =>
+		sameTokens(candidate.variantTokens, group.variantTokens);
+	if (group.isBase) {
+		const result: Array<{ cls: number; group: Group }> = [{ cls: 0, group }];
+		const rollingBase = rolling
+			.filter((candidate) => candidate.variantTokens.length === 0)
+			.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
+		for (const candidate of rollingBase) {
+			result.push({ cls: 1, group: candidate });
+		}
+		return result;
+	}
+
+	const newest = newestNumericBuild(group, compatible);
 	if (group.version !== undefined) {
-		const selected = group.version;
+		const selectedIsRolling = isRolling(group.version);
+		const selected =
+			selectedIsRolling && newest !== undefined
+				? String(newest)
+				: group.version;
 		const selectedValue = versionValue(selected);
-		const allowed = compatible.filter(
+		const aliasesNewest =
+			selectedIsRolling || (newest !== undefined && selectedValue === newest);
+		const numeric = compatible.filter(
 			(candidate) =>
 				!candidate.isBase &&
 				candidate.version !== undefined &&
-				versionValue(candidate.version) <= selectedValue,
+				!isRolling(candidate.version),
 		);
-		const class1 = allowed
-			.filter(
+		const rollingEffective = aliasesNewest ? rolling : [];
+		const exactEquivalents = [
+			...numeric.filter(
 				(candidate) =>
-					candidate.version === selected &&
-					!sameTokens(candidate.variantTokens, group.variantTokens),
-			)
-			.sort((left, right) => {
-				const distance =
-					variantDistance(left.variantTokens, group.variantTokens) -
-					variantDistance(right.variantTokens, group.variantTokens);
-				if (distance !== 0) return distance;
-				const count = left.variantTokens.length - right.variantTokens.length;
-				if (count !== 0) return count;
-				return left.groupStem.localeCompare(right.groupStem);
-			});
+					candidate.version === selected && sameVariants(candidate),
+			),
+			...rollingEffective.filter(sameVariants),
+		].sort((left, right) => left.groupStem.localeCompare(right.groupStem));
+		const result: Array<{ cls: number; group: Group }> = [
+			{ cls: 0, group },
+			...exactEquivalents.map((candidate) => ({ cls: 0, group: candidate })),
+		];
+		const class1 = [
+			...numeric.filter(
+				(candidate) =>
+					candidate.version === selected && !sameVariants(candidate),
+			),
+			...rollingEffective.filter((candidate) => !sameVariants(candidate)),
+		].sort((left, right) => {
+			const distance =
+				variantDistance(left.variantTokens, group.variantTokens) -
+				variantDistance(right.variantTokens, group.variantTokens);
+			if (distance !== 0) return distance;
+			const count = left.variantTokens.length - right.variantTokens.length;
+			if (count !== 0) return count;
+			return left.groupStem.localeCompare(right.groupStem);
+		});
+		const allowed = numeric.filter(
+			(candidate) => versionValue(candidate.version ?? "0") <= selectedValue,
+		);
 		const class2 = allowed
 			.filter(
 				(candidate) =>
-					candidate.version !== undefined &&
-					versionValue(candidate.version) < selectedValue &&
-					sameTokens(candidate.variantTokens, group.variantTokens),
+					versionValue(candidate.version ?? "0") < selectedValue &&
+					sameVariants(candidate),
 			)
 			.sort(compareVersionDesc);
 		const class3 = compatible
@@ -1115,15 +1258,14 @@ function candidateGroupsFor(
 				(candidate) =>
 					!candidate.isBase &&
 					candidate.version === undefined &&
-					sameTokens(candidate.variantTokens, group.variantTokens),
+					sameVariants(candidate),
 			)
 			.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
 		const class4 = allowed
 			.filter(
 				(candidate) =>
-					candidate.version !== undefined &&
-					versionValue(candidate.version) < selectedValue &&
-					!sameTokens(candidate.variantTokens, group.variantTokens),
+					versionValue(candidate.version ?? "0") < selectedValue &&
+					!sameVariants(candidate),
 			)
 			.sort((left, right) => {
 				const version =
@@ -1143,7 +1285,7 @@ function candidateGroupsFor(
 				(candidate) =>
 					!candidate.isBase &&
 					candidate.version === undefined &&
-					!sameTokens(candidate.variantTokens, group.variantTokens),
+					!sameVariants(candidate),
 			)
 			.sort((left, right) => {
 				const distance =
@@ -1166,37 +1308,47 @@ function candidateGroupsFor(
 		for (const candidate of bases) result.push({ cls: 9, group: candidate });
 		return result;
 	}
+
 	const explicit = compatible.filter(
-		(candidate) => !candidate.isBase && candidate.version !== undefined,
+		(candidate) =>
+			!candidate.isBase &&
+			candidate.version !== undefined &&
+			!isRolling(candidate.version),
 	);
 	const versionless = compatible.filter(
 		(candidate) => !candidate.isBase && candidate.version === undefined,
 	);
-	const class1 = explicit
-		.filter((candidate) =>
-			sameTokens(candidate.variantTokens, group.variantTokens),
-		)
-		.sort(compareVersionDesc);
-	const class2 = explicit
-		.filter(
-			(candidate) => !sameTokens(candidate.variantTokens, group.variantTokens),
-		)
-		.sort((left, right) => {
-			const distance =
-				variantDistance(left.variantTokens, group.variantTokens) -
-				variantDistance(right.variantTokens, group.variantTokens);
-			if (distance !== 0) return distance;
-			const version =
-				versionValue(right.version ?? "0") - versionValue(left.version ?? "0");
-			if (version !== 0) return version;
-			const count = left.variantTokens.length - right.variantTokens.length;
-			if (count !== 0) return count;
-			return left.groupStem.localeCompare(right.groupStem);
-		});
+	const rollingExact = rolling
+		.filter(sameVariants)
+		.sort((left, right) => left.groupStem.localeCompare(right.groupStem));
+	const result: Array<{ cls: number; group: Group }> = [
+		{ cls: 0, group },
+		...rollingExact.map((candidate) => ({ cls: 0, group: candidate })),
+	];
+	const class1 = explicit.filter(sameVariants).sort(compareVersionDesc);
+	const rollingValue = newest ?? 0;
+	const class2 = [
+		...explicit.filter((candidate) => !sameVariants(candidate)),
+		...rolling.filter((candidate) => !sameVariants(candidate)),
+	].sort((left, right) => {
+		const distance =
+			variantDistance(left.variantTokens, group.variantTokens) -
+			variantDistance(right.variantTokens, group.variantTokens);
+		if (distance !== 0) return distance;
+		const leftValue = isRolling(left.version)
+			? rollingValue
+			: versionValue(left.version ?? "0");
+		const rightValue = isRolling(right.version)
+			? rollingValue
+			: versionValue(right.version ?? "0");
+		const version = rightValue - leftValue;
+		if (version !== 0) return version;
+		const count = left.variantTokens.length - right.variantTokens.length;
+		if (count !== 0) return count;
+		return left.groupStem.localeCompare(right.groupStem);
+	});
 	const class3 = versionless
-		.filter(
-			(candidate) => !sameTokens(candidate.variantTokens, group.variantTokens),
-		)
+		.filter((candidate) => !sameVariants(candidate))
 		.sort((left, right) => {
 			const distance =
 				variantDistance(left.variantTokens, group.variantTokens) -
@@ -1453,10 +1605,7 @@ export async function loadCatalog(
 		const rawName = model.name ?? model.modelID;
 		const cleaned = cleanDisplay(rawName, providerID, providerName, idTokens);
 		const namespaced = /^[^/]+\//.test(model.modelID);
-		const exposed =
-			!namespaced && isSubsequence(idTokens, cleaned.tokens)
-				? cleaned.tokens
-				: idTokens;
+		const exposed = exposedTokens(namespaced, idTokens, cleaned.tokens);
 		declaredRecords.push({
 			baseURL,
 			cleanName: cleaned.cleanName,
@@ -1524,10 +1673,7 @@ export async function loadCatalog(
 			const rawName = entry.name ?? entry.id;
 			const cleaned = cleanDisplay(rawName, providerID, providerName, idTokens);
 			const namespaced = /^[^/]+\//.test(entry.id);
-			const exposed =
-				!namespaced && isSubsequence(idTokens, cleaned.tokens)
-					? cleaned.tokens
-					: idTokens;
+			const exposed = exposedTokens(namespaced, idTokens, cleaned.tokens);
 			list.push({
 				baseURL,
 				cleanName: cleaned.cleanName,
@@ -1670,6 +1816,7 @@ export async function loadCatalog(
 	const sources = new Map<string, ModelRecord>();
 	for (const [key, group] of merged.groups) {
 		const siblings = siblingIndex.get(siblingKeyOf(group)) ?? [group];
+		if (rollingAliasesNumeric(group, siblings)) continue;
 		const candidates = candidateRoutesFor(group, siblings, db);
 		families.push({
 			exactRoutes: group.routes.slice(),

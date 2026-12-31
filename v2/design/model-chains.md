@@ -145,12 +145,16 @@ family any more — that is the whole point of "DeepSeek gone, use MiMo".
 
 Group identity is inferred generically from exposed names and ids by containment: the nearest
 exposed ancestor of a model id, plus the first 4-8 digit version token in the suffix and the
-remaining variant tokens. A model line's base is an exposed root, or an exposed prefix that has a
-version-bearing child; every other exposed sequence is a selectable version/variant group
-(`1214`, `1214 TEE`, `1214 Uncensored TEE`, `Fast`, `1214 Fast`, `1017`). Only metadata folds:
-`free`/declared `$0`, provider-decoration aliases inferred from the provider's own id/name, and a
-non-price, non-version id suffix omitted by the provider's display name. Display groups never
-split on `(free)`; explicit `paid` stays a price marker/group.
+remaining variant tokens. A parenthesized `(latest)` marker is also a rolling build token, not
+provider decoration: it becomes the group's version so a provider can spell the newest build as
+either `1214` or `(latest)`. If a name already carries a numeric build next to `(latest)`, the
+numeric token wins and the marker is dropped from the variant list. A model line's base is an
+exposed root, or an exposed prefix that has a version-bearing child; every other exposed sequence
+is a selectable version/variant group (`1214`, `1214 TEE`, `1214 Uncensored TEE`, `Fast`,
+`1214 Fast`, `1017`, `(latest)`, `Fast (latest)`). Only metadata folds: `free`/declared `$0`,
+provider-decoration aliases inferred from the provider's own id/name, and a non-price,
+non-version id suffix omitted by the provider's display name. Display groups never split on
+`(free)`; explicit `paid` stays a price marker/group.
 
 Automatic rows are provider-priority authoritative: every loaded provider with an eligible candidate
 appears once, using its closest candidate group from the sibling pool, in its provider-priority slot.
@@ -164,7 +168,14 @@ version is the ceiling and the base row is base-only. Semantic versions under a 
 stay separate: `glm-5.3` and `glm-5.2`, `qwen-4.1` and `qwen-4`, and a semantic version versus its
 unversioned base never link as automatic fallbacks or stand-ins; mixing them is custom-chain-only.
 Build numbers (`1017`, `1214`) keep their existing lower-version/base fallback within the build
-family, and same-semantic-version variants (`5.3` vs `5.3 Fast`) keep normal variant ordering. On a
+family, and same-semantic-version variants (`5.3` vs `5.3 Fast`) keep normal variant ordering.
+Rolling `latest` groups are matched as the newest numeric build in that sibling family: a chain for
+`1214` treats a provider's variant-less `(latest)` model as the same build and variant, ahead of
+`(latest) Fast`, and a `(latest)` row reciprocally treats the newest numeric same-variant build as
+equivalent. A chain capped at an older build (`1017` when `1214` exists) excludes the newer rolling
+alias, while a base row accepts a variant-less rolling alias as its class 1 stand-in. When a newest numeric group with the same variants exists, the rolling model stays in the sibling
+candidate pool rather than appearing as a duplicate picker row; when no numeric build exists,
+`latest` is its own visible rolling version and still matches its own variants. On a
 paid credential the same candidate group's free sibling ranks before its paid route; the same group's
 free and paid tiers remain one provider entry, and a free target of a farther variant or lower
 version never outranks a closer paid candidate group.

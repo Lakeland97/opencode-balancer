@@ -2117,6 +2117,10 @@ describe("provider-standalone automatic rows", () => {
 			"open-design",
 		]);
 		expect(
+			base?.targets.find((route) => route.providerID === "commandcode")
+				?.candidateClass,
+		).toBe(1);
+		expect(
 			base?.targets.some((route) =>
 				/(?:1017|1214|-tee|-fast)/i.test(route.modelID),
 			),
@@ -2128,7 +2132,7 @@ describe("provider-standalone automatic rows", () => {
 			providerOrder,
 		);
 		expect(v1214?.targets.map((route) => route.candidateClass)).toEqual([
-			0, 0, 0, 5, 0, 0, 0, 9,
+			0, 0, 0, 0, 0, 0, 0, 9,
 		]);
 		for (const providerID of providerOrder) {
 			expect(
@@ -2148,11 +2152,11 @@ describe("provider-standalone automatic rows", () => {
 			"deepseek-v4.1-flash",
 		]);
 		expect(byProvider("commandcode").map((route) => route.modelID)).toEqual([
-			"deepseek/deepseek-v4.1-flash-fast",
+			"deepseek/deepseek-v4.1-flash",
 		]);
 		expect(
 			byProvider("commandcode").map((route) => route.modelID),
-		).not.toContain("deepseek/deepseek-v4.1-flash");
+		).not.toContain("deepseek/deepseek-v4.1-flash-fast");
 		expect(byProvider("deepinfra").map((route) => route.modelID)).toEqual([
 			"deepseek-ai/DeepSeek-V4.1-Flash-1214",
 		]);
@@ -2186,20 +2190,22 @@ describe("provider-standalone automatic rows", () => {
 		const v1017 = familyOf(catalog, "deepseek-v4.1-flash-1017");
 		expect(v1017?.targets.map((route) => route.providerID)).toEqual([
 			"tokenrouter",
-			"commandcode",
 			"deepinfra",
 			"saygm",
 			"cline-pass",
 			"open-design",
 		]);
 		expect(v1017?.targets.map((route) => route.candidateClass)).toEqual([
-			0, 5, 0, 0, 0, 9,
+			0, 0, 0, 0, 9,
 		]);
 		expect(v1017?.exactRoutes?.map((route) => route.providerID).sort()).toEqual(
 			["cline-pass", "deepinfra", "saygm", "tokenrouter"],
 		);
 		expect(
 			v1017?.targets.some((route) => /(?:1214|-tee)/i.test(route.modelID)),
+		).toBe(false);
+		expect(
+			v1017?.targets.some((route) => route.providerID === "commandcode"),
 		).toBe(false);
 
 		const vTee = familyOf(catalog, "deepseek-v4.1-flash-1214-tee");
@@ -2211,7 +2217,7 @@ describe("provider-standalone automatic rows", () => {
 			providerOrder,
 		);
 		expect(vTee?.targets.map((route) => route.candidateClass)).toEqual([
-			1, 1, 1, 5, 1, 0, 0, 9,
+			1, 1, 1, 1, 1, 0, 0, 9,
 		]);
 		expect(
 			vTee?.targets.filter((route) => route.providerID === "cline-pass"),
@@ -2228,19 +2234,7 @@ describe("provider-standalone automatic rows", () => {
 			providerOrder,
 		);
 		expect(vUncensored?.targets.map((route) => route.candidateClass)).toEqual([
-			1, 1, 1, 5, 1, 0, 1, 9,
-		]);
-
-		const fast = familyOf(catalog, "deepseek-v4.1-flash-fast");
-		expect(fast?.name).toBe("DeepSeek V4.1 Flash Fast");
-		expect(fast?.exactRoutes?.map((route) => route.providerID)).toEqual([
-			"commandcode",
-		]);
-		expect(fast?.targets.map((route) => route.providerID)).toEqual(
-			providerOrder,
-		);
-		expect(fast?.targets.map((route) => route.candidateClass)).toEqual([
-			1, 2, 1, 0, 2, 2, 2, 9,
+			1, 1, 1, 1, 1, 0, 1, 9,
 		]);
 
 		const vFast = familyOf(catalog, "deepseek-v4.1-flash-1214-fast");
@@ -2251,20 +2245,154 @@ describe("provider-standalone automatic rows", () => {
 			providerOrder,
 		);
 		expect(vFast?.targets.map((route) => route.candidateClass)).toEqual([
-			0, 1, 0, 3, 1, 1, 1, 9,
+			0, 1, 0, 0, 1, 1, 1, 9,
 		]);
+		expect(
+			vFast?.targets.find((route) => route.providerID === "commandcode")
+				?.modelID,
+		).toBe("deepseek/deepseek-v4.1-flash-fast");
 
 		for (const key of [
 			"deepseek-v4.1-flash-1017",
 			"deepseek-v4.1-flash-1214-tee",
 			"deepseek-v4.1-flash-1214-uncensored-tee",
-			"deepseek-v4.1-flash-fast",
 			"deepseek-v4.1-flash-1214-fast",
 		]) {
 			expect(keys).toContain(key);
 		}
+		expect(keys).not.toContain("deepseek-v4.1-flash-fast");
+		expect(keys).not.toContain("deepseek-v4.1-flash-latest");
+		expect(keys).not.toContain("deepseek-v4.1-flash-latest-fast");
 		expect(keys).not.toContain("deepseek-v4.1-flash-deepinfra");
 		expect(keys.some((key) => key.endsWith("-free"))).toBe(false);
+	});
+
+	test("a rolling latest model aliases the newest build without provider-specific rules", async () => {
+		const db = freshDb();
+		for (const providerID of [
+			"p-latest",
+			"p-exact",
+			"p-old",
+			"p-fast",
+			"p-base",
+		]) {
+			ensureAccount(db, providerID);
+		}
+		const catalog = await loadCatalog(
+			ctxWith([
+				priced("p-latest", "nova-flash", "Nova Flash (latest)"),
+				priced("p-latest", "nova-flash-fast", "Nova Flash Fast (latest)"),
+				priced("p-exact", "nova-flash-1214", "Nova Flash 1214"),
+				priced("p-old", "nova-flash-1017", "Nova Flash 1017"),
+				priced("p-fast", "nova-flash-1214-fast", "Nova Flash 1214 Fast"),
+				priced("p-base", "nova-flash", "Nova Flash"),
+			]),
+			db,
+		);
+		const target = (key: string, providerID: string) =>
+			familyOf(catalog, key)?.targets.find(
+				(route) => route.providerID === providerID,
+			);
+
+		expect(target("nova-flash-1214", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash",
+		});
+		expect(target("nova-flash-1214", "p-exact")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash-1214",
+		});
+		expect(target("nova-flash-1214", "p-old")).toMatchObject({
+			candidateClass: 2,
+			modelID: "nova-flash-1017",
+		});
+		expect(target("nova-flash-1214", "p-base")).toMatchObject({
+			candidateClass: 9,
+			modelID: "nova-flash",
+		});
+
+		expect(target("nova-flash-1214-fast", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash-fast",
+		});
+		expect(target("nova-flash-1214-fast", "p-fast")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash-1214-fast",
+		});
+		expect(target("nova-flash-1214-fast", "p-exact")).toMatchObject({
+			candidateClass: 1,
+			modelID: "nova-flash-1214",
+		});
+		expect(target("nova-flash-1017", "p-latest")).toBeUndefined();
+		expect(target("nova-flash", "p-base")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash",
+		});
+		expect(target("nova-flash", "p-latest")).toMatchObject({
+			candidateClass: 1,
+			modelID: "nova-flash",
+		});
+
+		expect(
+			catalog.families.some((family) => family.key === "nova-flash-latest"),
+		).toBe(false);
+		expect(
+			catalog.families.some(
+				(family) => family.key === "nova-flash-latest-fast",
+			),
+		).toBe(false);
+	});
+
+	test("a latest-only family keeps its rolling row visible and pairs variants", async () => {
+		const db = freshDb();
+		for (const providerID of ["p-latest", "p-alt", "p-base"]) {
+			ensureAccount(db, providerID);
+		}
+		const catalog = await loadCatalog(
+			ctxWith([
+				priced("p-latest", "nova-flash", "Nova Flash (latest)"),
+				priced("p-latest", "nova-flash-fast", "Nova Flash Fast (latest)"),
+				priced("p-alt", "nova-flash", "Nova Flash (latest)"),
+				priced("p-base", "nova-flash", "Nova Flash"),
+			]),
+			db,
+		);
+		const target = (key: string, providerID: string) =>
+			familyOf(catalog, key)?.targets.find(
+				(route) => route.providerID === providerID,
+			);
+
+		expect(familyOf(catalog, "nova-flash-latest")?.name).toBe(
+			"Nova Flash (latest)",
+		);
+		expect(target("nova-flash-latest", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash",
+		});
+		expect(target("nova-flash-latest", "p-alt")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash",
+		});
+		expect(target("nova-flash-latest", "p-base")).toMatchObject({
+			candidateClass: 9,
+			modelID: "nova-flash",
+		});
+
+		expect(familyOf(catalog, "nova-flash-latest-fast")?.name).toBe(
+			"Nova Flash Fast (latest)",
+		);
+		expect(target("nova-flash-latest-fast", "p-latest")).toMatchObject({
+			candidateClass: 0,
+			modelID: "nova-flash-fast",
+		});
+		expect(target("nova-flash-latest-fast", "p-alt")).toMatchObject({
+			candidateClass: 1,
+			modelID: "nova-flash",
+		});
+		expect(target("nova-flash-latest-fast", "p-base")).toMatchObject({
+			candidateClass: 9,
+			modelID: "nova-flash",
+		});
 	});
 });
 

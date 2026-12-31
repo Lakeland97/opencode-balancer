@@ -813,8 +813,14 @@ describe("automatic variant routing", () => {
 				paid("opencode", D1214),
 				paid("tokenrouter", D1214),
 				paid("opencode-go", D1214),
-				paid("commandcode", D_BASE),
-				paid("commandcode", "deepseek-v4.1-flash-fast"),
+				{
+					...paid("commandcode", D_BASE),
+					name: "DeepSeek V4.1 Flash (latest)",
+				},
+				{
+					...paid("commandcode", "deepseek-v4.1-flash-fast"),
+					name: "DeepSeek V4.1 Flash Fast (latest)",
+				},
 				paid("deepinfra", D1214),
 				paid("saygm", D1214),
 				paid("cline-pass", D1214),
@@ -832,7 +838,7 @@ describe("automatic variant routing", () => {
 			["opencode", D1214, 0],
 			["tokenrouter", D1214, 0],
 			["opencode-go", D1214, 0],
-			["commandcode", "deepseek-v4.1-flash-fast", 5],
+			["commandcode", D_BASE, 0],
 			["deepinfra", D1214, 0],
 			["saygm", D1214, 0],
 			["cline-pass", D1214, 0],
@@ -842,11 +848,9 @@ describe("automatic variant routing", () => {
 			family.targets.filter((target) => target.providerID === "commandcode"),
 		).toHaveLength(1);
 		expect(
-			family.targets.some(
-				(target) =>
-					target.providerID === "commandcode" && target.modelID === D_BASE,
-			),
-		).toBe(false);
+			family.targets.find((target) => target.providerID === "commandcode")
+				?.modelID,
+		).toBe(D_BASE);
 		expect(
 			new Set(family.targets.map((target) => target.providerID)).size,
 		).toBe(providerOrder.length);
@@ -870,7 +874,7 @@ describe("automatic variant routing", () => {
 					targetKey("opencode", D1214, "a"),
 					targetKey("tokenrouter", D1214, "a"),
 					targetKey("opencode-go", D1214, "a"),
-					targetKey("commandcode", "deepseek-v4.1-flash-fast", "a"),
+					targetKey("commandcode", D_BASE, "a"),
 				]),
 			)?.providerID,
 		).toBe("deepinfra");
