@@ -7,6 +7,7 @@ import {
 	DISPATCH_KIND_HEADER,
 	DISPATCH_PACKAGE,
 	DISPATCH_PROVIDER_ID,
+	targetTools,
 } from "../server/dispatch-spec";
 
 describe("dispatch contract", () => {
@@ -23,6 +24,65 @@ describe("dispatch contract", () => {
 		expect(DISPATCH_GLOBAL as symbol).toBe(
 			Symbol.for("opencode-balancer.dispatch"),
 		);
+	});
+
+	test("target tools drop freeform markers so compatible upstreams get a function schema", () => {
+		class CanonicalTool {
+			description: string;
+			freeform?: unknown;
+			inputSchema: Record<string, unknown>;
+			name: string;
+			type: string;
+			constructor(input: Record<string, unknown>) {
+				this.description = String(input.description ?? "");
+				this.freeform = input.freeform;
+				this.inputSchema = (input.inputSchema ?? {}) as Record<string, unknown>;
+				this.name = String(input.name ?? "");
+				this.type = String(input.type ?? "tool");
+			}
+		}
+		const freeform = new CanonicalTool({
+			description: "run code",
+			freeform: { type: "text" },
+			inputSchema: {
+				properties: { code: { type: "string" } },
+				required: ["code"],
+				type: "object",
+			},
+			name: "execute",
+			type: "tool",
+		});
+		const native = {
+			freeform: { type: "text" },
+			name: "native_custom",
+			native: { api: "responses" },
+			type: "tool",
+		};
+		const namespace = {
+			name: "mcp",
+			tools: [freeform],
+			type: "namespace",
+		};
+		const tools = [freeform, native, namespace];
+		const stripped = targetTools(tools) as unknown[];
+		expect(stripped).not.toBe(tools);
+		const execute = stripped[0] as CanonicalTool & {
+			freeform?: unknown;
+			name?: string;
+			inputSchema?: unknown;
+		};
+		expect(execute).toBeInstanceOf(CanonicalTool);
+		expect(execute.name).toBe("execute");
+		expect(execute.inputSchema).toEqual(freeform.inputSchema);
+		expect("freeform" in execute).toBe(false);
+		expect(freeform.freeform).toEqual({ type: "text" });
+		expect(stripped[1]).toBe(native);
+		const nested = stripped[2] as { tools: CanonicalTool[] };
+		expect(nested).not.toBe(namespace);
+		expect(nested.tools[0]).toBeInstanceOf(CanonicalTool);
+		expect("freeform" in (nested.tools[0] as CanonicalTool)).toBe(false);
+		const nativeOnly = targetTools([native]) as unknown[];
+		expect(nativeOnly[0]).toBe(native);
 	});
 
 	test("changed production files keep no wire allowlist", () => {

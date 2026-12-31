@@ -262,6 +262,39 @@ function targetMessages(messages: unknown): unknown {
 	return changed ? next : messages;
 }
 
+/**
+ * Freeform tools target the host's generic dispatch protocol and reach a
+ * compatible target as OpenAI Chat's newer `type:"custom"` tool, which many
+ * compatible upstreams reject as an invalid request. The direct host route
+ * sends the same canonical tool as a function with its existing schema, so
+ * remove only the `freeform` marker before target encoding.
+ */
+export function targetTools(tools: unknown): unknown {
+	if (!Array.isArray(tools)) return tools;
+	let changed = false;
+	const next = tools.map((tool) => {
+		if (!tool || typeof tool !== "object") return tool;
+		const record = tool as Record<string, unknown>;
+		if (record.type === "namespace" && Array.isArray(record.tools)) {
+			const nested = targetTools(record.tools);
+			if (nested === record.tools) return tool;
+			changed = true;
+			const clone = Object.create(Object.getPrototypeOf(tool));
+			Object.assign(clone, record, { tools: nested });
+			return clone;
+		}
+		if (record.freeform === undefined || record.native !== undefined) {
+			return tool;
+		}
+		changed = true;
+		const clone = Object.create(Object.getPrototypeOf(tool));
+		Object.assign(clone, record);
+		delete clone.freeform;
+		return clone;
+	});
+	return changed ? next : tools;
+}
+
 export function targetRequestFor(
 	request: LLMRequest,
 	model: LanguageModel,
@@ -269,12 +302,14 @@ export function targetRequestFor(
 	const clone = Object.create(
 		Object.getPrototypeOf(request) ?? Object.prototype,
 	) as LLMRequest;
+	const tools = targetTools((request as { tools?: unknown }).tools);
 	Object.assign(clone, request, {
 		http: targetHttp(request),
 		messages: targetMessages(
 			(request as { messages?: unknown }).messages,
 		) as LLMRequest["messages"],
 		model,
+		...(tools === undefined ? {} : { tools }),
 	});
 	return clone;
 }

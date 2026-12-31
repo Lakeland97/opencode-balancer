@@ -1304,17 +1304,57 @@ export function createRollingHook(input: {
 			// key, a missing segment or a prior cut with unkeyable messages defers.
 			return false;
 		}
-		// A new turn starts here; clear any previous turn's cut and overflow flag.
-		const current: TurnState = { key, turnToken };
+		// A cut trims only the request on its way out; the host still reloads
+		// the full conversation on the next turn. Re-apply the kept suffix before
+		// measuring: otherwise the small measured prompt from the trimmed request
+		// lets the next turn skip the cut and send the whole history again, then
+		// the measured prompt jumps back up and the following turn cuts again.
+		// That full/trim alternation destroys prompt-cache hits. The prior boundary
+		// is carried only after the same unique contiguous segment validation as
+		// a same-turn replay; a failed validation leaves the request untouched.
+		let carried = false;
+		if (prior && hasCut) {
+			carried = replayCut(
+				event,
+				{ ...prior, cutToken: turnToken, turnToken },
+				turnToken,
+			);
+		}
+		// A new turn starts here; clear any previous turn's cut and overflow flag
+		// unless the carried cut above was replayed for this turn.
+		const current: TurnState =
+			carried && prior
+				? {
+						...prior,
+						cutToken: turnToken,
+						key,
+						overflowLogged: false,
+						turnToken,
+					}
+				: { key, turnToken };
 		remember(event.sessionID, current);
 
 		const targets = await input.resolve(
 			event.sessionID,
 			typeof event.model.id === "string" ? event.model.id : undefined,
 		);
-		if (targets.length === 0) return false;
+		if (targets.length === 0) return carried;
 		const tightest = weighTargets(input.db, targets)[0];
-		if (!tightest) return false;
+		if (!tightest) return carried;
+
+		const familyKey = tightest.target.familyKey;
+		const hardWindow =
+			tightest.target.context !== undefined &&
+			Number.isFinite(tightest.target.context) &&
+			tightest.target.context > 0
+				? tightest.target.context
+				: undefined;
+		if (carried) {
+			current.cutThreshold = tightest.threshold;
+			current.cutHardWindow = hardWindow;
+			current.cutFamilyKey = familyKey;
+			remember(event.sessionID, current);
+		}
 
 		const overhead = estimateOverheadTokens(event);
 		const rawFull = estimateRequestTokens(event);
@@ -1342,13 +1382,26 @@ export function createRollingHook(input: {
 
 		// The actual current request is under the keep: cancel silently, even if a
 		// stale measured step says the threshold was crossed.
-		if (mode === "rolling" && actualMessages <= keep) return false;
+		if (mode === "rolling" && actualMessages <= keep) return carried;
 
-		const recordCut = (fitted: { messages: M[] }) => {
+		const recordCut = (fitted: {
+			messages: M[];
+			collapsed?: Map<string, CollapsedToolResult>;
+			cutCollapseTarget?: number;
+		}) => {
+			const keptCollapsed = current.collapsed;
+			const keptCollapseTarget = current.cutCollapseTarget;
 			recordCutState(current, turnToken, fitted, tightest);
+			if (
+				current.collapsed === undefined &&
+				keptCollapsed &&
+				keptCollapsed.size > 0
+			) {
+				current.collapsed = keptCollapsed;
+				current.cutCollapseTarget = keptCollapseTarget;
+			}
 			remember(event.sessionID, current);
 		};
-		const familyKey = tightest.target.familyKey;
 
 		// Hard-window safety for a genuinely new request only.
 		if (hardCeiling !== undefined && actualMessages > hardCeiling) {
@@ -1363,7 +1416,7 @@ export function createRollingHook(input: {
 					"compact",
 					`${familyKey}: emergency (hard window) cannot fit even the newest whole turn under ${formatTokens(hardCeiling)} tokens; left unchanged`,
 				);
-				return false;
+				return carried;
 			}
 			event.messages = fitted.messages;
 			if (fitted.keptTokens > hardCeiling) {
@@ -1382,14 +1435,14 @@ export function createRollingHook(input: {
 		}
 
 		// The measured prompt (or whole-request fallback) is the trigger source.
-		if (estimate < tightest.threshold) return false;
+		if (estimate < tightest.threshold) return carried;
 
 		if (mode === "trim") {
 			// No normal trim when overhead leaves no positive message budget; the
 			// over-window case above already logged its cannot-fit emergency.
-			if (!hasBudget) return false;
+			if (!hasBudget) return carried;
 			const trimmed = trimMessages(event.messages, budget, hardCeiling);
-			if (!trimmed) return false;
+			if (!trimmed) return carried;
 			event.messages = trimmed.messages;
 			if (trimmed.emergency) {
 				input.recordLog(
@@ -1407,8 +1460,8 @@ export function createRollingHook(input: {
 		}
 
 		const fitted = rollMessages(event.messages, keep, hardCeiling);
-		if (!fitted) return false;
-		if (!fitted.emergency && fitted.keptTokens < keep) return false;
+		if (!fitted) return carried;
+		if (!fitted.emergency && fitted.keptTokens < keep) return carried;
 		event.messages = fitted.messages;
 		if (fitted.emergency) {
 			input.recordLog(

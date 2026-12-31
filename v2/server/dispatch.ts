@@ -11,6 +11,7 @@ import {
 	DISPATCH_RUNTIMES_GLOBAL,
 	type DispatchRuntime,
 	type DispatchTarget,
+	targetTools,
 } from "./dispatch-spec";
 import { recordLog } from "./log";
 import { markRateLimited } from "./request-state";
@@ -223,6 +224,14 @@ async function targetFrom(
 	route: ChosenRoute,
 	request: LLMRequest,
 ): Promise<DispatchTarget> {
+	// An already-loaded provider module may still encode the host's freeform
+	// tools as Chat `type:"custom"` tools. Normalize the request in place here
+	// as well as in `targetRequestFor`, so a reloaded plugin repairs the live
+	// dispatch path without requiring a host restart.
+	const tools = targetTools((request as { tools?: unknown }).tools);
+	if (tools !== undefined && tools !== (request as { tools?: unknown }).tools) {
+		(request as { tools?: unknown }).tools = tools;
+	}
 	const packageName = route.package;
 	if (!packageName) {
 		throw new UnsupportedTargetPackage(`${route.providerID} (no package)`);

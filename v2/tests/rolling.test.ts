@@ -4834,7 +4834,7 @@ describe("same-turn rolling-cut replay", () => {
 		expect(mixed.logs).toHaveLength(1);
 	});
 
-	test("a new user prompt under threshold clears the prior cut for its continuation", async () => {
+	test("a new user prompt under threshold carries the prior cut instead of sending the full history", async () => {
 		const db = rollingDb("0.2", "0.1");
 		const logs: string[] = [];
 		let contextCalls = 0;
@@ -4859,11 +4859,18 @@ describe("same-turn rolling-cut replay", () => {
 		expect(logs).toHaveLength(1);
 		expect(contextCalls).toBe(1);
 
+		// The prior cut's measured prompt is low, while the host reloads all of
+		// base plus u4. The cut must carry forward rather than re-expand to base.
 		measuredMode = true;
 		const newTurnMessages = [...base, sized("user", 10, "u4")];
 		const newTurn = contextEvent(newTurnMessages);
-		expect(await hook(newTurn)).toBe(false);
-		expect(newTurn.messages).toEqual(newTurnMessages);
+		expect(await hook(newTurn)).toBe(true);
+		expect(newTurn.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+			"u4",
+		]);
 		expect(logs).toHaveLength(1);
 		expect(contextCalls).toBe(2);
 
@@ -4873,8 +4880,15 @@ describe("same-turn rolling-cut replay", () => {
 			agenticResult("r1", "t1", 10),
 		];
 		const continuation = contextEvent(continuationMessages);
-		expect(await hook(continuation)).toBe(false);
-		expect(continuation.messages).toEqual(continuationMessages);
+		expect(await hook(continuation)).toBe(true);
+		expect(continuation.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"u3",
+			"u4",
+			"c1",
+			"r1",
+		]);
 		expect(logs).toHaveLength(1);
 		expect(contextCalls).toBe(2);
 	});
@@ -5595,14 +5609,16 @@ describe("instruction-prefixed cuts and replays in rolling and trim hooks", () =
 			{
 				db: () => rollingDb("0.2", "0.16"),
 				mode: "rolling",
-				nextDropped: 4,
+				nextCut: true,
+				nextDropped: 2,
 				nextIds: ["sys", "dev", "u3", "c1", "r1", "a3", "u4"],
 				nextKept: 182,
 			},
 			{
 				db: () => trimDb("0.35"),
 				mode: "trim",
-				nextDropped: 2,
+				nextCut: false,
+				nextDropped: 0,
 				nextIds: ["sys", "dev", "u2", "a2", "u3", "c1", "r1", "a3", "u4"],
 				nextKept: 342,
 			},
@@ -5706,10 +5722,15 @@ describe("instruction-prefixed cuts and replays in rolling and trim hooks", () =
 			expect(idsOf(newEvent.messages)).toEqual(entry.nextIds);
 			expect(newEvent.messages[0]).toBe(base[0]);
 			expect(newEvent.messages[1]).toBe(base[1]);
-			expect(logs).toHaveLength(2);
-			expect(logs[1]).toContain(
-				`${entry.mode} dropped ${entry.nextDropped} older messages, keeping ${entry.nextKept}`,
-			);
+			if (entry.nextCut) {
+				expect(logs).toHaveLength(2);
+				expect(logs[1]).toContain(
+					`${entry.mode} dropped ${entry.nextDropped} older messages, keeping ${entry.nextKept}`,
+				);
+			} else {
+				// The prior trim already fits the new turn without another cut.
+				expect(logs).toHaveLength(1);
+			}
 			expect(contextCalls).toBe(2);
 			expect(resolveCalls).toBe(2);
 		}
