@@ -545,7 +545,17 @@ describe("provider re-declaration", () => {
 	test("declared Balancer models use the dispatch package", async () => {
 		const db = freshDb();
 		const host = hostingCtx(twoConnectors);
-		await registerBalancerProvider({ ctx: host.ctx, db });
+		// Registration reads remote catalogues when models carry base URLs; keep
+		// that read local so a slow DNS resolver cannot timeout the test.
+		const original = globalThis.fetch;
+		globalThis.fetch = (async () => {
+			throw new Error("offline");
+		}) as unknown as typeof fetch;
+		try {
+			await registerBalancerProvider({ ctx: host.ctx, db });
+		} finally {
+			globalThis.fetch = original;
+		}
 
 		const row = host.declared("deepseek-v4.1-flash");
 		expect(row).toBeDefined();
