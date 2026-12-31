@@ -1,5 +1,12 @@
 # @thelioo/opencode-balancer
 
+## 0.5.1
+
+### Patch Changes
+
+- 7dd9992: Make model chains provider-agnostic: rows group by exposed model, every target keeps its own provider package, and a local dispatch provider encodes each hop and fails over across protocols.
+- 7dd9992: Let rolling and trim prune inside an active tool turn, and optionally save trimmed tool results to recoverable temp files with a stub left in the request.
+
 ## 0.5.0
 
 ### Minor Changes
