@@ -2,12 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
 import { saveAccount, setAccountEnabled } from "../core/accounts";
-import {
-	saveChain,
-	wireFamilyOf,
-	wireGroupTag,
-	wireLabelTag,
-} from "../core/chains";
+import { saveChain } from "../core/chains";
 import {
 	clearUnknownWindowFallback,
 	readUnknownWindowFallback,
@@ -17,10 +12,6 @@ import {
 	writeUnknownWindowFallback,
 } from "../core/context";
 import { migrate } from "../core/schema";
-import {
-	wireFamilyOf as chainWireFamilyOf,
-	sameWire,
-} from "../server/chain-actions";
 import {
 	invalidateCatalog,
 	loadCatalog,
@@ -514,6 +505,7 @@ type DeclaredModel = {
 	family?: string;
 	id: string;
 	limit?: { context: number; output?: number };
+	package?: string;
 	type?: string;
 };
 
@@ -550,6 +542,18 @@ function hostingCtx(data: unknown[]) {
 type Editor = { add: (input: { models: DeclaredModel[] }) => void };
 
 describe("provider re-declaration", () => {
+	test("declared Balancer models use the dispatch package", async () => {
+		const db = freshDb();
+		const host = hostingCtx(twoConnectors);
+		await registerBalancerProvider({ ctx: host.ctx, db });
+
+		const row = host.declared("deepseek-v4.1-flash");
+		expect(row).toBeDefined();
+		expect(row?.family).toBe("deepseek-v4.1-flash");
+		expect(row?.package?.startsWith("file://")).toBe(true);
+		expect(row?.package?.endsWith("dispatch-provider.ts")).toBe(true);
+	});
+
 	test("a window the provider never published is not the host's placeholder", async () => {
 		const db = freshDb();
 		// The host fills a default window into every connector it loads, so a
@@ -1409,7 +1413,7 @@ describe("borrowing a window from an identical model", () => {
 		).toMatchObject({ assumedFrom: "p2", context: 1_048_000 });
 	});
 
-	test("a published window in a later family retires the fallback before earlier families resolve", async () => {
+	test("a published window in the merged family retires the fallback", async () => {
 		const db = freshDb();
 		const label = "DeepSeek V4.1 Flash";
 		const anthropic = "@opencode/ai/providers/anthropic-compatible";
@@ -1450,21 +1454,18 @@ describe("borrowing a window from an identical model", () => {
 		);
 		invalidateCatalog();
 		const catalog = await loadCatalog(hostWith(fourProviders, data), db);
-		const defaultFamily = catalog.families.find(
-			(family) => family.key === "deepseek-v4.1-flash",
+		// The two spellings are one family now, so the provider's own published
+		// window lands on the row that routes and retires the fallback there.
+		const family = catalog.families.find(
+			(entry) => entry.key === "deepseek-v4.1-flash",
 		);
 		expect(
-			defaultFamily?.targets.find((entry) => entry.providerID === "p1"),
-		).toMatchObject({
-			assumedFrom: "p2",
-			context: 1_048_000,
-			contextSource: "assumed",
-		});
-		const laterFamily = catalog.families.find(
-			(family) => family.key === "deepseek-v4.1-flash-anthropic",
-		);
+			catalog.families.some((entry) =>
+				entry.key.startsWith("deepseek-v4.1-flash-"),
+			),
+		).toBe(false);
 		expect(
-			laterFamily?.targets.find((entry) => entry.providerID === "p1"),
+			family?.targets.find((entry) => entry.providerID === "p1"),
 		).toMatchObject({ context: 321_000, contextSource: "published" });
 		expect(readUnknownWindowFallback(db, "p1", "deepseek-v4.1-flash")).toBe(
 			false,
@@ -1668,10 +1669,12 @@ function familyOf(
 				key: string;
 				name: string;
 				exactRoutes?: readonly { modelID: string; providerID: string }[];
+				package: string;
 				routes: readonly {
 					free?: boolean;
-					freeVariant?: { modelID: string };
+					freeVariant?: { modelID: string; package: string };
 					modelID: string;
+					package: string;
 					providerID: string;
 				}[];
 				stored?: boolean;
@@ -1679,8 +1682,13 @@ function familyOf(
 					baseURL?: string;
 					candidateClass?: number;
 					free?: boolean;
-					freeVariant?: { context?: number; modelID: string };
+					freeVariant?: {
+						context?: number;
+						modelID: string;
+						package: string;
+					};
 					modelID: string;
+					package: string;
 					providerID: string;
 				}[];
 		  }
@@ -1782,99 +1790,190 @@ describe("generic containment families", () => {
 	});
 });
 
-describe("wire-family guards and tags", () => {
-	test("chat-compatible packages share rows while every other family stays separate", async () => {
+describe("provider-agnostic families", () => {
+	test("one family holds chat, messages, responses, and Vercel routes", async () => {
 		const db = freshDb();
-		for (const providerID of ["p3", "p4", "p5", "p6", "p7", "p8"]) {
-			ensureAccount(db, providerID);
-		}
-		const openResponses = "@opencode/ai/providers/openai-compatible/responses";
-		const openResponsesAlias =
-			"@opencode/ai/providers/openai-compatible-responses";
-		const openaiResponses = "@opencode/ai/providers/openai/responses";
+		for (const providerID of ["p3", "p4"]) ensureAccount(db, providerID);
+		const openResponses = "@opencode/ai/providers/openai/responses";
 		const anthropic = "@opencode/ai/providers/anthropic-compatible";
-		const google = "@opencode/ai/providers/google";
-		const googleInteractions = "@opencode/ai/providers/google/interactions";
-		const deepinfra = "@opencode/ai/providers/deepinfra";
-		const unknown = "vendor/custom-pkg";
+		const vercel = "@opencode/ai/providers/vercel-ai-gateway";
 
 		const catalog = await loadCatalog(
 			ctxWith([
 				priced("p1", "alpha-beta", "Alpha Beta"),
-				priced("p2", "alpha-beta", "Alpha Beta", {
+				priced("p2", "alpha-beta", "Alpha Beta", { package: anthropic }),
+				priced("p3", "alpha-beta", "Alpha Beta", {
 					package: openResponses,
 				}),
-				priced("p3", "alpha-beta", "Alpha Beta", {
-					package: openResponsesAlias,
-				}),
-				priced("p4", "alpha-beta", "Alpha Beta", {
-					package: openaiResponses,
-				}),
-				priced("p5", "alpha-beta", "Alpha Beta", { package: anthropic }),
-				priced("p6", "alpha-beta", "Alpha Beta", { package: google }),
-				priced("p7", "alpha-beta", "Alpha Beta", {
-					package: googleInteractions,
-				}),
-				priced("p8", "alpha-beta", "Alpha Beta", { package: deepinfra }),
-				priced("p1", "gamma", "Gamma", { package: unknown }),
+				priced("p4", "alpha-beta", "Alpha Beta", { package: vercel }),
 			]),
 			db,
 		);
 
-		const chat = familyOf(catalog, "alpha-beta");
-		expect(chat?.name).toBe("Alpha Beta");
-		expect(chat?.targets.map((route) => route.providerID).sort()).toEqual([
-			"p1",
-			"p8",
-		]);
+		const family = familyOf(catalog, "alpha-beta");
+		expect(family).toBeDefined();
+		// The mixed-package row carries no wire suffix in its label.
+		expect(family?.name).toBe("Alpha Beta");
 		expect(
-			catalog.families.some((family) => family.key.includes("deepinfra")),
-		).toBe(false);
-
-		const open = familyOf(catalog, "alpha-beta-open-responses");
-		expect(open?.name).toBe("Alpha Beta (responses)");
-		expect(open?.targets.map((route) => route.providerID).sort()).toEqual([
+			catalog.families.filter((entry) => entry.name === "Alpha Beta"),
+		).toHaveLength(1);
+		expect(family?.targets.map((route) => route.providerID).sort()).toEqual([
+			"p1",
 			"p2",
 			"p3",
+			"p4",
 		]);
-
-		const openai = familyOf(catalog, "alpha-beta-openai-responses");
-		expect(openai?.name).toBe("Alpha Beta (openai-responses)");
-		expect(openai?.targets.map((route) => route.providerID)).toEqual(["p4"]);
-
-		expect(familyOf(catalog, "alpha-beta-anthropic")?.name).toBe(
-			"Alpha Beta (anthropic)",
+		const packages = new Map(
+			family?.targets.map((route) => [route.providerID, route.package]),
 		);
-		expect(familyOf(catalog, "alpha-beta-google-gemini")?.name).toBe(
-			"Alpha Beta (google)",
-		);
-		expect(familyOf(catalog, "alpha-beta-google-interactions")?.name).toBe(
-			"Alpha Beta (google-interactions)",
+		expect(packages.get("p1")).toBe(PACKAGE);
+		expect(packages.get("p2")).toBe(anthropic);
+		expect(packages.get("p3")).toBe(openResponses);
+		expect(packages.get("p4")).toBe(vercel);
+	});
+
+	test("legacy wire-suffixed stored chains merge deterministically without losing targets", async () => {
+		const load = async (order: "base-first" | "suffix-first") => {
+			const db = v2ChainDb(order);
+			migrate(db);
+			invalidateCatalog();
+			return { catalog: await loadCatalog(ctxWith([]), db), db };
+		};
+
+		for (const order of ["base-first", "suffix-first"] as const) {
+			const { catalog, db } = await load(order);
+			const merged = familyOf(catalog, "alpha-beta");
+			expect(merged).toBeDefined();
+			expect(merged?.name).toBe("Alpha Beta");
+			expect(merged?.targets.map((route) => route.providerID)).toEqual([
+				"p1",
+				"p2",
+			]);
+			expect(merged?.package).toBe(PACKAGE);
+			expect(familyOf(catalog, "alpha-beta-anthropic")).toBeUndefined();
+
+			// A row the user names with the same suffix after v3 is their own
+			// name, not a leftover marker.
+			saveChain(db, {
+				familyKey: "gamma-anthropic",
+				label: "Gamma",
+				package: PACKAGE,
+				targets: [
+					{
+						baseURL: "https://p1.invalid/v1",
+						modelID: "gamma",
+						providerID: "p1",
+					},
+				],
+			});
+			invalidateCatalog();
+			const after = await loadCatalog(ctxWith([]), db);
+			expect(familyOf(after, "gamma-anthropic")).toBeDefined();
+			expect(familyOf(after, "gamma")).toBeUndefined();
+		}
+	});
+
+	test("stored catalog route uses each target's package", async () => {
+		const db = freshDb();
+		const packageB = "@opencode/ai/providers/anthropic-compatible";
+		saveChain(db, {
+			familyKey: "row",
+			label: "Row",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "alpha-1",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p2.invalid/v1",
+					modelID: "alpha-1",
+					package: packageB,
+					providerID: "p2",
+				},
+				{
+					baseURL: "https://p3.invalid/v1",
+					modelID: "alpha-1",
+					providerID: "p3",
+				},
+			],
+		});
+
+		const catalog = await loadCatalog(ctxWith([]), db);
+		const targets = familyOf(catalog, "row")?.targets ?? [];
+		expect(targets.map((target) => target.package)).toEqual([
+			PACKAGE,
+			packageB,
+			PACKAGE,
+		]);
+	});
+
+	test("free spelling carries its own package", async () => {
+		const db = freshDb();
+		const freePackage = "@opencode/ai/providers/anthropic-compatible";
+		const catalog = await loadCatalog(
+			ctxWith([
+				priced("p1", "alpha-1", "Alpha 1"),
+				priced("p1", "alpha-1-free", "Alpha 1", {
+					free: true,
+					package: freePackage,
+				}),
+			]),
+			db,
 		);
 
-		const customKey = catalog.families
-			.map((family) => family.key)
-			.find((key) => key.startsWith("gamma-package-"));
-		expect(customKey).toBeDefined();
-		expect(familyOf(catalog, customKey ?? "")?.name).toBe("Gamma (custom-pkg)");
+		const route = familyOf(catalog, "alpha-1")?.targets.find(
+			(entry) => entry.providerID === "p1",
+		);
+		expect(route?.package).toBe(PACKAGE);
+		expect(route?.freeVariant?.modelID).toBe("alpha-1-free");
+		expect(route?.freeVariant?.package).toBe(freePackage);
+	});
 
-		expect(wireGroupTag(openResponses)).toBe("open-responses");
-		expect(wireGroupTag(openResponsesAlias)).toBe("open-responses");
-		expect(wireLabelTag(openResponses)).toBe("responses");
-		expect(wireGroupTag(openaiResponses)).toBe("openai-responses");
-		expect(wireLabelTag(openaiResponses)).toBe("openai-responses");
-		expect(wireGroupTag(anthropic)).toBe("anthropic");
-		expect(wireLabelTag(anthropic)).toBe("anthropic");
-		expect(wireGroupTag(google)).toBe("google-gemini");
-		expect(wireLabelTag(google)).toBe("google");
-		expect(wireGroupTag(googleInteractions)).toBe("google-interactions");
-		expect(wireLabelTag(googleInteractions)).toBe("google-interactions");
-		expect(wireGroupTag(deepinfra)).toBe("");
-		expect(wireLabelTag(deepinfra)).toBe("");
-		expect(wireGroupTag(unknown)).toMatch(/^package-/);
-		expect(wireLabelTag(unknown)).toBe("custom-pkg");
-		expect(sameWire(deepinfra, PACKAGE)).toBe(true);
-		expect(wireFamilyOf(deepinfra)).toBe(chainWireFamilyOf(deepinfra));
+	test("two free siblings without an exact paid package pick a stable winner", async () => {
+		const paidPackage = "@opencode/ai/providers/openai-compatible";
+		const packageB = "@opencode/ai/providers/anthropic-compatible";
+		const packageC = "@opencode/ai/providers/google-interactions";
+		const load = async (reversed: boolean) => {
+			const db = freshDb();
+			saveChain(db, {
+				familyKey: "alpha-1",
+				label: "Alpha 1",
+				package: paidPackage,
+				targets: [
+					{
+						baseURL: "https://p1.invalid/v1",
+						modelID: "alpha-1",
+						package: paidPackage,
+						providerID: "p1",
+					},
+				],
+			});
+			const siblings = [
+				priced("p1", "alpha-1-free", "Alpha 1", {
+					free: true,
+					package: packageB,
+				}),
+				priced("p1", "alpha-1-free", "Alpha 1", {
+					free: true,
+					package: packageC,
+				}),
+			];
+			if (reversed) siblings.reverse();
+			invalidateCatalog();
+			const catalog = await loadCatalog(ctxWith(siblings), db);
+			return familyOf(catalog, "alpha-1")?.targets.find(
+				(entry) => entry.providerID === "p1",
+			)?.freeVariant;
+		};
+
+		const forward = await load(false);
+		const reversed = await load(true);
+		expect(forward?.package).toBe(packageB);
+		expect(forward?.modelID).toBe("alpha-1-free");
+		expect(reversed).toEqual(forward);
 	});
 });
 
@@ -2952,3 +3051,60 @@ describe("fallback candidate classes", () => {
 		);
 	});
 });
+
+/** A v2 database (schema_migrations 1 and 2) with two colliding stored chains. */
+function v2ChainDb(order: "base-first" | "suffix-first") {
+	const db = new Database(":memory:");
+	db.exec(`
+        CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );
+        INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1);
+        INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1);
+        CREATE TABLE model_chains (
+            family_key TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            package TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE model_chain_targets (
+            family_key TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            PRIMARY KEY (family_key, provider_id, model_id)
+        );
+    `);
+	const chains = [
+		{
+			familyKey: "alpha-beta",
+			label: "Alpha Beta",
+			providerID: "p1",
+		},
+		{
+			familyKey: "alpha-beta-anthropic",
+			label: "Alpha Beta (anthropic)",
+			providerID: "p2",
+		},
+	];
+	const ordered = order === "base-first" ? chains : [chains[1], chains[0]];
+	for (const entry of ordered) {
+		db.query<unknown, [string, string, string]>(
+			`INSERT INTO model_chains (family_key, label, package, updated_at)
+             VALUES (?, ?, ?, 1)`,
+		).run(entry.familyKey, entry.label, PACKAGE);
+		db.query<unknown, [string, string, string, string]>(
+			`INSERT INTO model_chain_targets
+                 (family_key, position, provider_id, model_id, base_url)
+             VALUES (?, 0, ?, ?, ?)`,
+		).run(
+			entry.familyKey,
+			entry.providerID,
+			"alpha-beta",
+			`https://${entry.providerID}.invalid/v1`,
+		);
+	}
+	return db;
+}

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
 	effectiveThreshold,
 	formatTokens,
+	readActiveTurnTrim,
 	readBufferEnforcement,
 	readBufferSpec,
 	readCompactPromptTokens,
@@ -10,8 +11,14 @@ import {
 	readContextMode,
 	readLimitSpec,
 	readTargetModelLimitSpec,
+	readToolResultCollapse,
 } from "../core/context";
-import type { ActiveContextLike, RollingMessage } from "../core/rolling";
+import type {
+	ActiveContextLike,
+	ActiveContextMessage,
+	RollingFitted,
+	RollingMessage,
+} from "../core/rolling";
 import {
 	estimateOverheadTokens,
 	estimateRequestTokens,
@@ -23,8 +30,13 @@ import {
 	rollMessages,
 	trimMessages,
 } from "../core/rolling";
+import { collapseToolResult, toolResultStubText } from "../core/tool-collapse";
 import { BALANCER_PROVIDER_ID } from "./connectors";
 import type { SessionTarget } from "./hooks";
+import {
+	createToolArtifactStore,
+	type ToolArtifactStore,
+} from "./tool-artifacts";
 
 /** The threshold a target's shares put its conversation at. */
 export function thresholdForTarget(
@@ -46,6 +58,29 @@ export function thresholdForTarget(
 		promptTokens: readCompactPromptTokens(db),
 		realContext: target.context,
 	});
+}
+
+/**
+ * How many raw host-style tokens the provider actually counts per estimate.
+ * OpenCode's measured prompt is the source of truth for the trigger; when it is
+ * larger than the host-style whole-request estimate, cuts must target the
+ * proportionally smaller raw budget instead of the raw threshold itself. Never
+ * relaxes a raw budget: an equal or smaller measured prompt leaves it at 1.
+ */
+function providerScale(
+	rawTokens: number,
+	measuredTokens: number | undefined,
+): number {
+	if (
+		measuredTokens === undefined ||
+		!Number.isFinite(measuredTokens) ||
+		measuredTokens <= 0 ||
+		!Number.isFinite(rawTokens) ||
+		rawTokens <= 0
+	) {
+		return 1;
+	}
+	return Math.max(1, measuredTokens / rawTokens);
 }
 
 /** A row the session has run, and the threshold its shares put it at. */
@@ -387,6 +422,63 @@ function isUserTurnStart(message: RollingMessage | undefined): boolean {
 	return true;
 }
 
+/** A user-role message that carries only tool results (a real continuation). */
+function isToolResultOnlyUserMessage(
+	message: RollingMessage | undefined,
+): boolean {
+	if (message?.role !== "user") return false;
+	const content = message.content;
+	if (!Array.isArray(content) || content.length === 0) return false;
+	return content.every((part) => {
+		const type =
+			typeof part === "object" && part !== null && !Array.isArray(part)
+				? (part as { type?: unknown }).type
+				: undefined;
+		return type === "tool-result" || type === "tool_result";
+	});
+}
+
+/** Tool/assistant or user-role tool-result continuation (not a new prompt). */
+function isRealContinuation(message: RollingMessage | undefined): boolean {
+	if (!message) return false;
+	if (message.role === "tool" || message.role === "assistant") return true;
+	return isToolResultOnlyUserMessage(message);
+}
+
+/**
+ * The genuine user turn a mid-turn cut may keep whole. With active context,
+ * only a real user-role message whose matching active entry is `user` counts; a
+ * synthetic/control user-role notice is never an anchor. Without active data,
+ * fall back to the user-message shape. Returns the message index or undefined.
+ */
+function findActiveTurnAnchor(
+	messages: readonly RollingMessage[],
+	active: readonly ActiveContextMessage[],
+): number | undefined {
+	if (active.length === 0) {
+		for (let index = messages.length - 1; index >= 0; index -= 1) {
+			if (isUserTurnStart(messages[index])) return index;
+		}
+		return undefined;
+	}
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = messages[index];
+		if (message?.role !== "user" || !isUserTurnStart(message)) continue;
+		const id = message.id;
+		if (typeof id !== "string" || id === "") continue;
+		let match: ActiveContextMessage | undefined;
+		for (let at = active.length - 1; at >= 0; at -= 1) {
+			const entry = active[at];
+			if (entry && entry.id === id) {
+				match = entry;
+				break;
+			}
+		}
+		if (match?.type === "user") return index;
+	}
+	return undefined;
+}
+
 type TurnState = {
 	key?: string;
 	turnToken?: string;
@@ -395,10 +487,76 @@ type TurnState = {
 	instructionIDs?: string[];
 	/** Derived/raw replay keys for the kept turn only; never the instruction prefix. */
 	keptKeys?: string[];
+	/** Saved active-turn tool-result stubs keyed by replay key. */
+	collapsed?: Map<string, { path: string; stub: string }>;
+	/** The full-request token target the active-turn collapse loop aimed at. */
+	cutCollapseTarget?: number;
+	cutThreshold?: number;
 	cutHardWindow?: number;
 	cutFamilyKey?: string;
 	overflowLogged?: boolean;
 };
+
+type CutFitted<M extends RollingMessage> = {
+	messages: M[];
+	collapsed?: Map<string, { path: string; stub: string }>;
+	cutCollapseTarget?: number;
+};
+
+/**
+ * The one recorder for every real cut, new-turn or active-turn. Stores the
+ * final message keys and the tightest threshold/window; a dropped-only
+ * fail-closed cut carries no collapsed map or collapse target.
+ */
+function recordCutState<M extends RollingMessage>(
+	state: TurnState,
+	token: string,
+	fitted: CutFitted<M>,
+	tightest: WeighedTarget,
+): void {
+	state.turnToken = token;
+	state.cutToken = token;
+	let lead = 0;
+	while (
+		lead < fitted.messages.length &&
+		isInstructionMessage(fitted.messages[lead])
+	) {
+		lead += 1;
+	}
+	const instructionIDs = keptIDsForReplay(fitted.messages.slice(0, lead));
+	const keptKeys = keptKeysForReplay(fitted.messages.slice(lead));
+	if (
+		instructionIDs !== undefined &&
+		keptKeys !== undefined &&
+		keptKeys.length > 0
+	) {
+		state.instructionIDs = instructionIDs;
+		state.keptKeys = keptKeys;
+	} else {
+		delete state.instructionIDs;
+		delete state.keptKeys;
+	}
+	state.cutThreshold = tightest.threshold;
+	state.cutHardWindow =
+		tightest.target.context !== undefined &&
+		Number.isFinite(tightest.target.context) &&
+		tightest.target.context > 0
+			? tightest.target.context
+			: undefined;
+	state.cutFamilyKey = tightest.target.familyKey;
+	state.overflowLogged = false;
+	if (
+		fitted.collapsed &&
+		fitted.collapsed.size > 0 &&
+		fitted.cutCollapseTarget !== undefined
+	) {
+		state.collapsed = fitted.collapsed;
+		state.cutCollapseTarget = fitted.cutCollapseTarget;
+	} else {
+		delete state.collapsed;
+		delete state.cutCollapseTarget;
+	}
+}
 
 /** One hook's bounded memory of the last accepted turn per session. */
 const MAX_SESSION_STATES = 256;
@@ -475,9 +633,16 @@ export function createRollingHook(input: {
 	sessionContext?: (
 		sessionID: string,
 	) => Promise<readonly ActiveContextLike[] | undefined>;
+	/** Recoverable tool-result artifacts; lazily created from the OS temp dir. */
+	artifacts?: ToolArtifactStore;
 	recordLog: (kind: "compact" | "error", text: string) => void;
 }) {
 	const states = new Map<string, TurnState>();
+	let artifactsStore = input.artifacts;
+	const getArtifacts = () => {
+		if (!artifactsStore) artifactsStore = createToolArtifactStore();
+		return artifactsStore;
+	};
 	const remember = (sessionID: string, state: TurnState) => {
 		if (!states.has(sessionID) && states.size >= MAX_SESSION_STATES) {
 			const oldest = states.keys().next().value;
@@ -579,22 +744,414 @@ export function createRollingHook(input: {
 		if (!isUserTurnStart(keptTurn[0])) return false;
 		const suffix = event.messages.slice(lastTurnPos + 1);
 		const replayed = [...instructionMessages, ...keptTurn, ...suffix];
-		event.messages = replayed;
-		if (state.cutHardWindow !== undefined && !state.overflowLogged) {
-			const full = estimateRequestTokens({
-				messages: replayed,
-				system: event.system,
-				tools: event.tools,
-			});
-			if (full > state.cutHardWindow) {
-				state.overflowLogged = true;
-				remember(event.sessionID, state);
-				input.recordLog(
-					"compact",
-					`${state.cutFamilyKey ?? ""}: active turn replay is over the hard window (${formatTokens(full)} of ${formatTokens(state.cutHardWindow)} tokens); cannot fit without splitting the active turn; left whole`,
-				);
+		const collapsed = state.collapsed;
+		if (collapsed && collapsed.size > 0) {
+			const replayKeys = replayKeysFor(replayed);
+			for (let index = 0; index < replayed.length; index += 1) {
+				const key = replayKeys[index];
+				if (key === undefined) continue;
+				const saved = collapsed.get(key);
+				if (!saved) continue;
+				const replacement = collapseToolResult(replayed[index], saved.stub);
+				if (replacement) replayed[index] = replacement as M;
 			}
 		}
+		event.messages = replayed;
+		return true;
+	};
+	/** One cannot-fit log per cut turn when a replayed request still overflows. */
+	const logReplayOverflow = <M extends RollingMessage>(
+		event: RollingContextEvent<M>,
+		state: TurnState,
+	): void => {
+		if (state.cutHardWindow === undefined || state.overflowLogged) return;
+		const full = estimateRequestTokens({
+			messages: event.messages,
+			system: event.system,
+			tools: event.tools,
+		});
+		if (full > state.cutHardWindow) {
+			state.overflowLogged = true;
+			remember(event.sessionID, state);
+			input.recordLog(
+				"compact",
+				`${state.cutFamilyKey ?? ""}: active turn replay is over the hard window (${formatTokens(full)} of ${formatTokens(state.cutHardWindow)} tokens); cannot fit without splitting the active turn; left whole`,
+			);
+		}
+	};
+	type CollapseOutcome<M extends RollingMessage> = {
+		messages: M[];
+		collapsed: Map<string, { path: string; stub: string }>;
+		added: number;
+		changed: boolean;
+		savedTokens: number;
+		full: number;
+		error?: string;
+	};
+	/**
+	 * Collapse the oldest collapsible tool results after the active anchor until
+	 * the full request estimate reaches `target`. Already-collapsed keys are
+	 * skipped; the first artifact failure logs once and stops the attempt.
+	 */
+	const collapseActiveResults = async <M extends RollingMessage>(args: {
+		event: RollingContextEvent<M>;
+		anchorIndex: number;
+		familyKey: string;
+		messages: readonly M[];
+		target: number;
+		collapsed?: Map<string, { path: string; stub: string }>;
+	}): Promise<CollapseOutcome<M>> => {
+		const messages = args.messages.slice();
+		const collapsed = new Map(args.collapsed ?? []);
+		const keys = replayKeysFor(messages);
+		let full = estimateRequestTokens({
+			messages,
+			system: args.event.system,
+			tools: args.event.tools,
+		});
+		let added = 0;
+		let savedTokens = 0;
+		let error: string | undefined;
+		const artifacts = getArtifacts();
+		for (
+			let index = args.anchorIndex + 1;
+			index < messages.length && full > args.target;
+			index += 1
+		) {
+			const message = messages[index];
+			if (message?.role !== "tool") continue;
+			const key = keys[index];
+			if (key === undefined) continue;
+			if (collapsed.has(key)) continue;
+			// Validate the message shape before writing anything to disk.
+			if (collapseToolResult(message, "") === undefined) continue;
+			const saved = await artifacts.save({
+				key,
+				message,
+				sessionID: args.event.sessionID,
+			});
+			if ("error" in saved) {
+				error = saved.error;
+				input.recordLog(
+					"compact",
+					`${args.familyKey}: active turn tool-result collapse failed (${saved.error}); that result was left intact`,
+				);
+				break;
+			}
+			const part = Array.isArray(message.content)
+				? (message.content[0] as { id?: unknown } | undefined)
+				: undefined;
+			const callID = typeof part?.id === "string" ? part.id : "";
+			const stub = toolResultStubText({
+				bytes: saved.bytes,
+				callID,
+				path: saved.path,
+				tokens: saved.tokens,
+			});
+			const replacement = collapseToolResult(message, stub);
+			if (!replacement) continue;
+			messages[index] = replacement as M;
+			collapsed.set(key, { path: saved.path, stub });
+			added += 1;
+			savedTokens += saved.tokens;
+			full = estimateRequestTokens({
+				messages,
+				system: args.event.system,
+				tools: args.event.tools,
+			});
+		}
+		return {
+			added,
+			changed: added > 0,
+			collapsed,
+			...(error !== undefined ? { error } : {}),
+			full,
+			messages,
+			savedTokens,
+		};
+	};
+	/**
+	 * After a replayed continuation, collapse only newly appended tool results
+	 * when the full post-replay request still exceeds the recorded threshold or
+	 * hard window. Gated so a small appended result stays whole; a top-up that
+	 * still overflows the hard window fails closed and discards its replacements.
+	 */
+	const topUpAfterReplay = async <M extends RollingMessage>(
+		event: RollingContextEvent<M>,
+		state: TurnState,
+	): Promise<void> => {
+		if (!readToolResultCollapse(input.db)) return;
+		if (
+			state.instructionIDs === undefined ||
+			(state.keptKeys?.length ?? 0) === 0
+		) {
+			return;
+		}
+		if (!isRealContinuation(event.messages.at(-1))) return;
+		const replayed = event.messages.slice();
+		const initialFull = estimateRequestTokens({
+			messages: replayed,
+			system: event.system,
+			tools: event.tools,
+		});
+		let raw: readonly ActiveContextLike[] | undefined;
+		if (input.sessionContext) {
+			try {
+				raw = await input.sessionContext(event.sessionID);
+			} catch {
+				raw = undefined;
+			}
+		}
+		const active = normalizeActiveContext(raw);
+		const measured = measuredRequestTokens(event, active);
+		const scale = providerScale(initialFull, measured);
+		const overHard =
+			state.cutHardWindow !== undefined &&
+			initialFull * scale > state.cutHardWindow;
+		const overThreshold =
+			state.cutThreshold !== undefined &&
+			initialFull * scale > state.cutThreshold;
+		if (!overHard && !overThreshold) return;
+		const limit = overHard
+			? (state.cutHardWindow as number)
+			: (state.cutThreshold as number);
+		const target = limit / scale;
+		const anchorIndex = findActiveTurnAnchor(replayed, active);
+		if (anchorIndex === undefined) return;
+		const outcome = await collapseActiveResults({
+			anchorIndex,
+			collapsed: state.collapsed,
+			event,
+			familyKey: state.cutFamilyKey ?? "",
+			messages: replayed,
+			target,
+		});
+		if (!outcome.changed) return;
+		if (
+			state.cutHardWindow !== undefined &&
+			outcome.full * scale > state.cutHardWindow
+		) {
+			// Fail closed for the new additions: event.messages keeps the replayed
+			// old stubs, newly appended results stay whole, and the saved map does
+			// not gain the discarded keys. logReplayOverflow records the overflow.
+			return;
+		}
+		event.messages = outcome.messages;
+		state.collapsed = outcome.collapsed;
+		state.cutCollapseTarget = target;
+		state.cutThreshold = state.cutThreshold ?? target;
+		remember(event.sessionID, state);
+		const keptTokens = estimateRequestTokens({ messages: outcome.messages });
+		input.recordLog(
+			"compact",
+			`${state.cutFamilyKey ?? ""}: active turn replay reached ${initialFull} of ${state.cutThreshold ?? target} tokens; collapsed ${outcome.added} tool results to ${formatTokens(target)} (saved ${formatTokens(outcome.savedTokens)} tokens), keeping ${formatTokens(keptTokens)}`,
+		);
+	};
+	/**
+	 * Mid-turn evaluation: only called for a real continuation when the
+	 * active-turn trim switch is on and the prior state has no cut. The anchored
+	 * genuine user prompt opens the active turn; only whole turns before it may
+	 * be dropped, and the active turn is kept whole.
+	 */
+	const evaluateActiveTurn = async <M extends RollingMessage>(
+		event: RollingContextEvent<M>,
+		prior: TurnState | undefined,
+		mode: "rolling" | "trim",
+	): Promise<boolean> => {
+		const originalMessages = event.messages.slice();
+		let raw: readonly ActiveContextLike[] | undefined;
+		if (input.sessionContext) {
+			try {
+				raw = await input.sessionContext(event.sessionID);
+			} catch {
+				raw = undefined;
+			}
+		}
+		const active = normalizeActiveContext(raw);
+		const anchorIndex = findActiveTurnAnchor(originalMessages, active);
+		if (anchorIndex === undefined) return false;
+		const anchorMessage = originalMessages[anchorIndex];
+		if (!anchorMessage) return false;
+		const anchorToken = turnTokenFor(anchorMessage);
+		const token =
+			prior?.turnToken !== undefined && prior.turnToken === anchorToken
+				? prior.turnToken
+				: anchorToken;
+
+		const targets = await input.resolve(
+			event.sessionID,
+			typeof event.model.id === "string" ? event.model.id : undefined,
+		);
+		if (targets.length === 0) return false;
+		const tightest = weighTargets(input.db, targets)[0];
+		if (!tightest) return false;
+
+		const overhead = estimateOverheadTokens(event);
+		const actualFull = estimateRequestTokens({
+			messages: originalMessages,
+			system: event.system,
+			tools: event.tools,
+		});
+		const measured = measuredRequestTokens(event, active);
+		const estimate = measured ?? actualFull;
+		const scale = providerScale(actualFull, measured);
+		const messageBudget = tightest.threshold / scale - overhead;
+		const windowBudget =
+			tightest.target.context !== undefined &&
+			Number.isFinite(tightest.target.context)
+				? tightest.target.context / scale - overhead
+				: undefined;
+		const hardCeiling =
+			windowBudget !== undefined && windowBudget > 0 ? windowBudget : undefined;
+		const keep =
+			mode === "rolling"
+				? readContextKeepTokens(input.db, tightest.threshold)
+				: 0;
+		const budget = messageBudget;
+		const hasBudget = Number.isFinite(budget) && budget > 0;
+		const hardWindow =
+			tightest.target.context !== undefined &&
+			Number.isFinite(tightest.target.context) &&
+			tightest.target.context > 0
+				? tightest.target.context
+				: undefined;
+		const overHard =
+			hardWindow !== undefined && actualFull * scale > hardWindow;
+		if (!overHard && estimate < tightest.threshold) return false;
+
+		let lead = 0;
+		while (
+			lead < originalMessages.length &&
+			isInstructionMessage(originalMessages[lead])
+		) {
+			lead += 1;
+		}
+		if (anchorIndex < lead) return false;
+
+		let fitted: RollingFitted<M> | undefined;
+		if (mode === "rolling") {
+			fitted = rollMessages(originalMessages, keep, hardCeiling);
+			if (fitted && !fitted.emergency && fitted.keptTokens < keep) {
+				fitted = undefined;
+			}
+		} else if (hasBudget) {
+			fitted = trimMessages(originalMessages, budget, hardCeiling);
+		}
+		if (fitted) {
+			if (fitted.dropped === 0) {
+				fitted = undefined;
+			} else {
+				let firstKept: RollingMessage | undefined;
+				for (const message of fitted.messages) {
+					if (!isInstructionMessage(message)) {
+						firstKept = message;
+						break;
+					}
+				}
+				const firstKeptIndex =
+					firstKept === undefined
+						? -1
+						: originalMessages.indexOf(firstKept as M);
+				if (firstKeptIndex < 0 || firstKeptIndex > anchorIndex) {
+					fitted = undefined;
+				}
+			}
+		}
+
+		const dropped = fitted?.dropped ?? 0;
+		const working: M[] = fitted ? fitted.messages : originalMessages;
+		const anchorWorkingIndex = anchorIndex - dropped;
+		if (anchorWorkingIndex < lead) return false;
+		let finalMessages: M[] = working;
+		let collapseMap: Map<string, { path: string; stub: string }> | undefined;
+		let collapseTarget: number | undefined;
+		let collapsedCount = 0;
+		let collapseSavedTokens = 0;
+		let postFull = estimateRequestTokens({
+			messages: finalMessages,
+			system: event.system,
+			tools: event.tools,
+		});
+		if (readToolResultCollapse(input.db)) {
+			const projectedPost = postFull * scale;
+			const overHardPost =
+				hardWindow !== undefined && projectedPost > hardWindow;
+			const overThresholdPost = projectedPost > tightest.threshold;
+			if (overHardPost || overThresholdPost) {
+				const target =
+					(overHardPost ? (hardWindow as number) : tightest.threshold) / scale;
+				const outcome = await collapseActiveResults({
+					anchorIndex: anchorWorkingIndex,
+					event,
+					familyKey: tightest.target.familyKey,
+					messages: finalMessages,
+					target,
+				});
+				finalMessages = outcome.messages;
+				postFull = outcome.full;
+				if (outcome.changed) {
+					collapseMap = outcome.collapsed;
+					collapseTarget = target;
+					collapsedCount = outcome.added;
+					collapseSavedTokens = outcome.savedTokens;
+				}
+			}
+		}
+		if (hardWindow !== undefined && postFull * scale > hardWindow) {
+			// Fail closed: discard any collapse replacements and never send the
+			// active turn split; keep only whole-turn drops strictly before the
+			// anchor, leave the active turn whole.
+			const finalDropped = [
+				...originalMessages.slice(0, lead),
+				...originalMessages.slice(anchorIndex),
+			] as M[];
+			const droppedOnly = anchorIndex - lead;
+			const activeFull = Math.round(
+				estimateRequestTokens({
+					messages: finalDropped,
+					system: event.system,
+					tools: event.tools,
+				}) * scale,
+			);
+			input.recordLog(
+				"compact",
+				`${tightest.target.familyKey}: active turn is over the hard window (${formatTokens(activeFull)} of ${formatTokens(hardWindow)} tokens); cannot fit without splitting the active turn; left whole`,
+			);
+			if (droppedOnly <= 0) return false;
+			event.messages = finalDropped;
+			const state = prior ?? { key: requestIdentity(originalMessages) };
+			recordCutState(state, token, { messages: finalDropped }, tightest);
+			state.overflowLogged = true;
+			remember(event.sessionID, state);
+			return true;
+		}
+		const changed = dropped > 0 || collapsedCount > 0;
+		if (!changed) return false;
+		event.messages = finalMessages;
+		const state = prior ?? { key: requestIdentity(originalMessages) };
+		recordCutState(
+			state,
+			token,
+			{
+				...(collapsedCount > 0 &&
+				collapseTarget !== undefined &&
+				collapseMap !== undefined
+					? { collapsed: collapseMap, cutCollapseTarget: collapseTarget }
+					: {}),
+				messages: finalMessages,
+			},
+			tightest,
+		);
+		remember(event.sessionID, state);
+		const keptTokens = estimateRequestTokens({ messages: finalMessages });
+		const collapseNote =
+			collapsedCount > 0 && collapseTarget !== undefined
+				? ` to ${formatTokens(collapseTarget)} (saved ${formatTokens(collapseSavedTokens)} tokens)`
+				: "";
+		input.recordLog(
+			"compact",
+			`${tightest.target.familyKey}: active turn reached ${estimate} of ${tightest.threshold} tokens; ${mode} dropped ${dropped} older messages, collapsed ${collapsedCount}${collapseNote}, keeping ${formatTokens(keptTokens)}`,
+		);
 		return true;
 	};
 	return async <M extends RollingMessage>(
@@ -608,12 +1165,27 @@ export function createRollingHook(input: {
 		if (event.model.providerID !== BALANCER_PROVIDER_ID) return false;
 		if (event.messages.length === 0) return false;
 
+		const activeTrim = readActiveTurnTrim(input.db);
 		const shapeNew = isNewAgentRequest(event.messages);
 		if (!shapeNew) {
-			// Tool/assistant/user-role tool-result continuation: no sessionContext,
-			// target lookup or log; replay a prior intact cut or defer unchanged.
+			// Tool/assistant/user-role tool-result continuation: replay a prior
+			// intact cut or defer unchanged; with the mid-turn switch on and no
+			// prior cut, evaluate the active turn's whole-turn pruning.
 			const prior = states.get(event.sessionID);
-			if (prior && replayCut(event, prior, prior.turnToken)) return true;
+			const hasPriorCut =
+				prior?.instructionIDs !== undefined &&
+				(prior?.keptKeys?.length ?? 0) > 0;
+			if (hasPriorCut) {
+				if (prior && replayCut(event, prior, prior.turnToken)) {
+					await topUpAfterReplay(event, prior);
+					logReplayOverflow(event, prior);
+					return true;
+				}
+				return false;
+			}
+			if (activeTrim && isRealContinuation(event.messages.at(-1))) {
+				return await evaluateActiveTurn(event, prior, mode);
+			}
 			return false;
 		}
 
@@ -634,7 +1206,10 @@ export function createRollingHook(input: {
 		// entry with no usable type) is not a genuine new request.
 		if (!isNewAgentRequest(event.messages, active)) {
 			const prior = states.get(event.sessionID);
-			if (prior && replayCut(event, prior, prior.turnToken)) return true;
+			if (prior && replayCut(event, prior, prior.turnToken)) {
+				logReplayOverflow(event, prior);
+				return true;
+			}
 			return false;
 		}
 
@@ -655,6 +1230,7 @@ export function createRollingHook(input: {
 				(!sameTurn || prior.cutToken === turnToken) &&
 				replayCut(event, prior, turnToken)
 			) {
+				logReplayOverflow(event, prior);
 				return true;
 			}
 			// Same user turn: never re-decide, cut again, or log. A missing kept
@@ -674,20 +1250,22 @@ export function createRollingHook(input: {
 		if (!tightest) return false;
 
 		const overhead = estimateOverheadTokens(event);
-		const messageBudget = tightest.threshold - overhead;
+		const rawFull = estimateRequestTokens(event);
+		const measured = measuredRequestTokens(event, active);
+		const estimate = measured ?? rawFull;
+		const scale = providerScale(rawFull, measured);
+		const messageBudget = tightest.threshold / scale - overhead;
 		// The hard ceiling is the target's own window less overhead, not the lower
 		// compaction threshold. Message tokens are compared against it; the whole
 		// request estimate already includes overhead.
 		const windowBudget =
 			tightest.target.context !== undefined &&
 			Number.isFinite(tightest.target.context)
-				? tightest.target.context - overhead
+				? tightest.target.context / scale - overhead
 				: undefined;
 		const hardCeiling =
 			windowBudget !== undefined && windowBudget > 0 ? windowBudget : undefined;
 		const actualMessages = estimateRequestTokens({ messages: event.messages });
-		const estimate =
-			measuredRequestTokens(event, active) ?? estimateRequestTokens(event);
 		const keep =
 			mode === "rolling"
 				? readContextKeepTokens(input.db, tightest.threshold)
@@ -700,35 +1278,7 @@ export function createRollingHook(input: {
 		if (mode === "rolling" && actualMessages <= keep) return false;
 
 		const recordCut = (fitted: { messages: M[] }) => {
-			current.cutToken = turnToken;
-			let lead = 0;
-			while (
-				lead < fitted.messages.length &&
-				isInstructionMessage(fitted.messages[lead])
-			) {
-				lead += 1;
-			}
-			const instructionIDs = keptIDsForReplay(fitted.messages.slice(0, lead));
-			const keptKeys = keptKeysForReplay(fitted.messages.slice(lead));
-			if (
-				instructionIDs !== undefined &&
-				keptKeys !== undefined &&
-				keptKeys.length > 0
-			) {
-				current.instructionIDs = instructionIDs;
-				current.keptKeys = keptKeys;
-			} else {
-				delete current.instructionIDs;
-				delete current.keptKeys;
-			}
-			current.cutHardWindow =
-				tightest.target.context !== undefined &&
-				Number.isFinite(tightest.target.context) &&
-				tightest.target.context > 0
-					? tightest.target.context
-					: undefined;
-			current.cutFamilyKey = tightest.target.familyKey;
-			current.overflowLogged = false;
+			recordCutState(current, turnToken, fitted, tightest);
 			remember(event.sessionID, current);
 		};
 		const familyKey = tightest.target.familyKey;

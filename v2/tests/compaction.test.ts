@@ -314,6 +314,7 @@ describe("one compaction per breach", () => {
 });
 
 const CATALOG_PACKAGE = "@opencode/ai/providers/openai-compatible";
+const FREE_PACKAGE = "@opencode/ai/providers/anthropic-compatible";
 
 function catalogRoute(
 	providerID: string,
@@ -375,6 +376,7 @@ describe("targets from the live family", () => {
 						baseURL: "https://p1.invalid/v1",
 						context: 180_000,
 						modelID: "alpha-1-free",
+						package: FREE_PACKAGE,
 					},
 				}),
 				catalogRoute("p2", 200_000, { free: true }),
@@ -425,6 +427,7 @@ describe("targets from the live family", () => {
 						baseURL: "https://p1.invalid/v1",
 						context: 180_000,
 						modelID: "alpha-1-free",
+						package: FREE_PACKAGE,
 					},
 				}),
 				catalogRoute("p1", 200_000, { modelID: "alpha-2" }),
@@ -449,9 +452,28 @@ describe("targets from the live family", () => {
 			]),
 		).toEqual([
 			["p1", "alpha-1", false, 327_680, CATALOG_PACKAGE],
-			["p1", "alpha-1-free", true, 180_000, CATALOG_PACKAGE],
+			["p1", "alpha-1-free", true, 180_000, FREE_PACKAGE],
 			["p1", "alpha-2", false, 200_000, CATALOG_PACKAGE],
 		]);
+	});
+
+	test("free target window uses the free variant package", () => {
+		const family = catalogFamily([
+			catalogRoute("p1", 327_680, {
+				freeVariant: {
+					baseURL: "https://p1.invalid/v1",
+					context: 180_000,
+					modelID: "alpha-1-free",
+					package: FREE_PACKAGE,
+				},
+			}),
+		]);
+
+		const free = targetsForFamily(family).find(
+			(target) => target.modelID === "alpha-1-free",
+		);
+		expect(free?.package).toBe(FREE_PACKAGE);
+		expect(free?.package).not.toBe(CATALOG_PACKAGE);
 	});
 
 	test("windowsFromCatalog keys free variants by free model id and skips unavailable targets", () => {
@@ -468,6 +490,7 @@ describe("targets from the live family", () => {
 						baseURL: "https://p1.invalid/v1",
 						context: 180_000,
 						modelID: "alpha-1-free",
+						package: FREE_PACKAGE,
 					},
 					modelID: "alpha-1",
 				}),

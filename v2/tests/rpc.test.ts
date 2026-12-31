@@ -17,7 +17,7 @@ import {
 import { getStoredChain, saveChain } from "../core/chains";
 import { migrate } from "../core/schema";
 import { balancerDefinition } from "../rpc";
-import { adoptTarget, sameWire } from "../server/chain-actions";
+import { adoptTarget } from "../server/chain-actions";
 import { invalidateCatalog, loadCatalog } from "../server/connectors";
 import {
 	invalidateRemoteModels,
@@ -62,6 +62,7 @@ describe("contract", () => {
 		const db = freshDb();
 		const rpc = await handlers(db);
 		await rpc.chains({});
+		await rpc.inUse({});
 		await rpc.list({});
 		await rpc.priority({});
 		await rpc.contextLimit({});
@@ -267,7 +268,7 @@ describe("chain rpc", () => {
 		).toEqual(["p2/other-model", "p1/p1-extra"]);
 	});
 
-	test("chainAdd appends a target and refuses a foreign wire format", async () => {
+	test("chainAdd accepts a model whose package differs from the row", async () => {
 		const db = freshDb();
 		const rpc = await handlers(db, [
 			...connectors,
@@ -276,24 +277,25 @@ describe("chain rpc", () => {
 
 		const added = (await rpc.chainAdd({
 			key: "deepseek-v4.1-flash",
-			modelID: "mimo-v2.6-flash",
+			modelID: "claude-opus-5-5",
 			providerID: "p2",
 		})) as { ok: boolean };
 		expect(added.ok).toBe(true);
-		expect(getStoredChain(db, "deepseek-v4.1-flash")?.targets).toHaveLength(2);
-
-		const refused = (await rpc.chainAdd({
-			key: "deepseek-v4.1-flash",
-			modelID: "claude-opus-5-5",
-			providerID: "p2",
-		})) as { message: string; ok: boolean };
-		expect(refused.ok).toBe(false);
-		expect(refused.message).toContain("speaks");
-		expect(refused.message).toContain(OTHER_PACKAGE);
+		const stored = getStoredChain(db, "deepseek-v4.1-flash");
+		expect(stored?.targets.map((target) => target.modelID)).toEqual([
+			"deepseek-v4.1-flash",
+			"claude-opus-5-5",
+		]);
+		// The target keeps its own package; the row's package is only the
+		// pre-v3 fallback.
+		expect(
+			stored?.targets.find((target) => target.modelID === "claude-opus-5-5")
+				?.package,
+		).toBe(OTHER_PACKAGE);
 
 		const duplicate = (await rpc.chainAdd({
 			key: "deepseek-v4.1-flash",
-			modelID: "mimo-v2.6-flash",
+			modelID: "claude-opus-5-5",
 			providerID: "p2",
 		})) as { message: string; ok: boolean };
 		expect(duplicate.ok).toBe(false);
@@ -433,6 +435,96 @@ describe("chain rpc", () => {
 		expect(second["p1/m2"]).toContain("in use");
 		expect(second["p2/m1"]).not.toContain("pending");
 		expect(second["p2/m1"]).not.toContain("in use");
+	});
+
+	test("two sessions on one row mark both providers and targets in use", async () => {
+		const db = freshDb();
+		const data = [
+			model("p1", "m1", 200_000, PACKAGE, "P1 M1"),
+			model("p2", "m1", 200_000, PACKAGE, "P2 M1"),
+		];
+		saveChain(db, {
+			familyKey: "m1",
+			label: "M1",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "m1",
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p2.invalid/v1",
+					modelID: "m1",
+					providerID: "p2",
+				},
+			],
+		});
+		const at = Date.now();
+		noteServed(
+			db,
+			"m1",
+			{
+				alias: "a",
+				modelID: "m1",
+				providerID: "p1",
+				sessionID: "s1",
+			},
+			at,
+		);
+		noteServed(
+			db,
+			"m1",
+			{
+				alias: "a",
+				modelID: "m1",
+				providerID: "p2",
+				sessionID: "s2",
+			},
+			at + 1,
+		);
+		const rpc = await handlers(db, data);
+
+		const serving = (await rpc.inUse({})) as {
+			entries: {
+				alias: string;
+				familyKey: string;
+				providerID: string;
+				sessionID?: string;
+			}[];
+		};
+		expect(serving.entries).toHaveLength(2);
+		expect(
+			serving.entries
+				.map((entry) => `${entry.sessionID}:${entry.providerID}/${entry.alias}`)
+				.sort(),
+		).toEqual(["s1:p1/a", "s2:p2/a"]);
+
+		const listed = (await rpc.list({})) as {
+			accounts: { alias: string; inUse: boolean; providerID: string }[];
+		};
+		expect(
+			listed.accounts
+				.filter((account) => account.inUse)
+				.map((account) => `${account.providerID}/${account.alias}`)
+				.sort(),
+		).toEqual(["p1/a", "p2/a"]);
+
+		const chains = (await rpc.chains({})) as {
+			rows: {
+				key: string;
+				targets: { modelID: string; providerID: string; state: string }[];
+			}[];
+		};
+		const row = chains.rows.find((entry) => entry.key === "m1");
+		const states = Object.fromEntries(
+			(row?.targets ?? []).map((target) => [
+				`${target.providerID}/${target.modelID}`,
+				target.state,
+			]),
+		);
+		expect(states["p1/m1"]).toContain("in use");
+		expect(states["p2/m1"]).toContain("in use");
 	});
 
 	test("chainMove rejects an unknown row", async () => {
@@ -753,13 +845,10 @@ describe("chain rpc", () => {
 		]);
 	});
 
-	test("chainModels offers only the wire format the row speaks", async () => {
+	test("chainModels lists every routable provider model", async () => {
 		const db = freshDb();
 		const rpc = await handlers(db, [
 			...connectors,
-			// commandcode really does declare one model twice, once per wire
-			// format. A row in the default format must not be offered the other,
-			// because adding it would be refused after the choice was made.
 			model("p2", "claude-fable-5-1", 200_000, PACKAGE, "Claude Fable 5.1"),
 			model(
 				"p2",
@@ -768,29 +857,32 @@ describe("chain rpc", () => {
 				"@opencode/ai/providers/anthropic-compatible",
 				"Claude Fable 5.1",
 			),
+			model("p2", "gemini-6-pro", 200_000, "@opencode/ai/providers/google"),
+			model("p2", "gpt-6", 200_000, "@opencode/ai/providers/openai/responses"),
+			model(
+				"p2",
+				"vercel-alpha",
+				200_000,
+				"@opencode/ai/providers/vercel-ai-gateway",
+			),
 		]);
 
-		const own = (await rpc.chainModels({
+		// The legacy `package` key is still accepted, but it no longer filters:
+		// every package the provider routes is offered to every row.
+		const listed = (await rpc.chainModels({
 			package: PACKAGE,
 			providerID: "p2",
 		})) as { models: { modelID: string }[] };
-		expect(own.models.map((entry) => entry.modelID).sort()).toEqual([
+		expect(listed.models.map((entry) => entry.modelID).sort()).toEqual([
 			"claude-fable-5-1",
+			"gemini-6-pro",
+			"gpt-6",
 			"mimo-v2.6-flash",
-		]);
-
-		// The same provider read for the other format returns that format's
-		// spelling of the same id and nothing from this one.
-		const other = (await rpc.chainModels({
-			package: "@opencode/ai/providers/anthropic-compatible",
-			providerID: "p2",
-		})) as { models: { modelID: string }[] };
-		expect(other.models.map((entry) => entry.modelID)).toEqual([
-			"claude-fable-5-1",
+			"vercel-alpha",
 		]);
 	});
 
-	test("chainModels and chainAdd keep Responses and Google packages out of a chat row", async () => {
+	test("chainAdd stores Responses and Google targets with their own packages", async () => {
 		const db = freshDb();
 		const openaiResponses = "@opencode/ai/providers/openai/responses";
 		const openResponses = "@opencode/ai/providers/openai-compatible/responses";
@@ -808,12 +900,14 @@ describe("chain rpc", () => {
 			package: PACKAGE,
 			providerID: "p2",
 		})) as { models: { modelID: string }[] };
-		expect(listed.models.map((entry) => entry.modelID)).toEqual([
+		expect(listed.models.map((entry) => entry.modelID).sort()).toEqual([
+			"gemini-6-pro",
+			"generic-responses",
+			"gpt-5.5-responses",
+			"interactions-6",
 			"mimo-v2.6-flash",
 		]);
 
-		// Each of these protocols has its own request shape; a chat row must
-		// refuse it with the package named, not store a body it cannot send.
 		const foreign = [
 			["gpt-5.5-responses", openaiResponses],
 			["generic-responses", openResponses],
@@ -821,14 +915,16 @@ describe("chain rpc", () => {
 			["interactions-6", googleInteractions],
 		] as const;
 		for (const [modelID, pkg] of foreign) {
-			const refused = (await rpc.chainAdd({
+			const added = (await rpc.chainAdd({
 				key: "deepseek-v4.1-flash",
 				modelID,
 				providerID: "p2",
-			})) as { message: string; ok: boolean };
-			expect(refused.ok).toBe(false);
-			expect(refused.message).toContain("speaks");
-			expect(refused.message).toContain(pkg);
+			})) as { ok: boolean };
+			expect(added.ok).toBe(true);
+			const target = getStoredChain(db, "deepseek-v4.1-flash")?.targets.find(
+				(entry) => entry.modelID === modelID,
+			);
+			expect(target?.package).toBe(pkg);
 		}
 	});
 });
@@ -1006,13 +1102,23 @@ describe("context limit rpc", () => {
 	});
 	test("the context mode and rolling keep round-trip, and bad values are refused", async () => {
 		const rpc = await handlers(freshDb());
-		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "compact" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "",
+			mode: "compact",
+			toolResultCollapse: false,
+		});
 
 		const rolling = (await rpc.setContextMode({ value: "rolling" })) as {
 			ok: boolean;
 		};
 		expect(rolling.ok).toBe(true);
-		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "rolling" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "",
+			mode: "rolling",
+			toolResultCollapse: false,
+		});
 
 		const badMode = (await rpc.setContextMode({ value: "sometimes" })) as {
 			message: string;
@@ -1028,20 +1134,35 @@ describe("context limit rpc", () => {
 			ok: boolean;
 		};
 		expect(trim.ok).toBe(true);
-		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "trim" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "",
+			mode: "trim",
+			toolResultCollapse: false,
+		});
 		await rpc.setContextMode({ value: "rolling" });
 
 		const keep = (await rpc.setContextKeep({ value: "20" })) as {
 			ok: boolean;
 		};
 		expect(keep.ok).toBe(true);
-		expect(await rpc.contextMode({})).toEqual({ keep: "20", mode: "rolling" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "20",
+			mode: "rolling",
+			toolResultCollapse: false,
+		});
 
 		const sharedKeep = (await rpc.setContextKeep({ value: "10%" })) as {
 			ok: boolean;
 		};
 		expect(sharedKeep.ok).toBe(true);
-		expect(await rpc.contextMode({})).toEqual({ keep: "10%", mode: "rolling" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "10%",
+			mode: "rolling",
+			toolResultCollapse: false,
+		});
 
 		// A malformed keep is refused and leaves the stored value alone.
 		const badKeep = (await rpc.setContextKeep({ value: "10%%" })) as {
@@ -1050,10 +1171,59 @@ describe("context limit rpc", () => {
 		};
 		expect(badKeep.ok).toBe(false);
 		expect(badKeep.message.length).toBeGreaterThan(0);
-		expect(await rpc.contextMode({})).toEqual({ keep: "10%", mode: "rolling" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "10%",
+			mode: "rolling",
+			toolResultCollapse: false,
+		});
 
 		await rpc.setContextKeep({ value: "" });
-		expect(await rpc.contextMode({})).toEqual({ keep: "", mode: "rolling" });
+		expect(await rpc.contextMode({})).toEqual({
+			activeTurnTrim: false,
+			keep: "",
+			mode: "rolling",
+			toolResultCollapse: false,
+		});
+	});
+	test("the context mode read carries both switches and defaults off", async () => {
+		const rpc = await handlers(freshDb());
+		expect(await rpc.contextMode({})).toMatchObject({
+			activeTurnTrim: false,
+			toolResultCollapse: false,
+		});
+		expect(
+			(await rpc.setActiveTurnTrim({ enabled: true })) as { ok: boolean },
+		).toMatchObject({ ok: true });
+		expect(await rpc.contextMode({})).toMatchObject({
+			activeTurnTrim: true,
+			toolResultCollapse: false,
+		});
+		expect(
+			(await rpc.setToolResultCollapse({ enabled: true })) as { ok: boolean },
+		).toMatchObject({ ok: true });
+		expect(await rpc.contextMode({})).toMatchObject({
+			activeTurnTrim: true,
+			toolResultCollapse: true,
+		});
+		expect(
+			(await rpc.setActiveTurnTrim({ enabled: false })) as { ok: boolean },
+		).toMatchObject({ ok: true });
+		expect(await rpc.contextMode({})).toMatchObject({
+			activeTurnTrim: false,
+			toolResultCollapse: false,
+		});
+	});
+	test("setToolResultCollapse is refused while active trim is off", async () => {
+		const rpc = await handlers(freshDb());
+		const before = await rpc.contextMode({});
+		const refused = (await rpc.setToolResultCollapse({ enabled: true })) as {
+			message: string;
+			ok: boolean;
+		};
+		expect(refused.ok).toBe(false);
+		expect(refused.message).toContain("active-turn trim");
+		expect(await rpc.contextMode({})).toEqual(before);
 	});
 	test("the global unknown window round-trips four modes and refuses bad values", async () => {
 		const rpc = await handlers(freshDb());
@@ -1879,12 +2049,16 @@ describe("chain GUI add with catalog-backed rows (deepinfra shape)", () => {
 					ids.filter((id) => id === "deepinfra/deepseek-v4.1-flash"),
 				).toHaveLength(1);
 
-				// Package filter: a row speaking another wire is not offered.
+				// The package key no longer filters: another row's package still
+				// sees every model the provider routes, because a row may hold
+				// targets of any protocol now.
 				const otherWire = (await rpc.chainModels({
 					package: OTHER_PACKAGE,
 					providerID: "deepinfra",
 				})) as { models: { modelID: string }[] };
-				expect(otherWire.models).toEqual([]);
+				expect(otherWire.models.map((entry) => entry.modelID).sort()).toEqual(
+					ids.slice().sort(),
+				);
 
 				// Adding to the other existing chain works even though chain A has
 				// the same provider/model.
@@ -2001,46 +2175,42 @@ describe("chain GUI add with catalog-backed rows (deepinfra shape)", () => {
 	});
 });
 
-describe("wire protocol families", () => {
-	test("sameWire merges only protocol-identical packages and falls back to exact", () => {
-		const chat = "@opencode/ai/providers/openai-compatible";
-		const deepinfra = "@opencode/ai/providers/deepinfra";
-		const openaiChat = "@opencode/ai/providers/openai/chat";
-		const anthropic = "@opencode/ai/providers/anthropic";
-		const anthropicCompatible = "@opencode/ai/providers/anthropic-compatible";
-		const openResponses = "@opencode/ai/providers/openai-compatible/responses";
-		const openResponsesAlias =
-			"@opencode/ai/providers/openai-compatible-responses";
-		const openaiResponses = "@opencode/ai/providers/openai/responses";
-		const google = "@opencode/ai/providers/google";
-		const googleInteractions = "@opencode/ai/providers/google/interactions";
+describe("provider-agnostic adoption", () => {
+	test("adoptTarget adopts a provider with no same-wire model", async () => {
+		const db = freshDb();
+		saveChain(db, {
+			familyKey: "deepseek-v4.1-flash",
+			label: "DeepSeek V4.1 Flash",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "deepseek-v4.1-flash",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+			],
+		});
+		const ctx = workingCtx([
+			...connectors,
+			model("p2", "deepseek-v4.1-flash", 200_000, OTHER_PACKAGE),
+		]);
+		invalidateCatalog();
+		const catalog = await loadCatalog(ctx as never, db);
+		const family = catalog.families.find(
+			(entry) => entry.key === "deepseek-v4.1-flash",
+		);
+		expect(family).toBeDefined();
 
-		// OpenAI chat protocol: openai-compatible, Deep Infra and the openai
-		// chat entrypoint are one family.
-		expect(sameWire(chat, deepinfra)).toBe(true);
-		expect(sameWire(chat, openaiChat)).toBe(true);
-		expect(sameWire(deepinfra, openaiChat)).toBe(true);
-
-		// Anthropic composes anthropic-compatible, so those two agree and do
-		// not agree with chat.
-		expect(sameWire(anthropic, anthropicCompatible)).toBe(true);
-		expect(sameWire(chat, anthropicCompatible)).toBe(false);
-
-		// The two Responses protocols share an endpoint but not a body shape.
-		expect(sameWire(openResponses, openResponsesAlias)).toBe(true);
-		expect(sameWire(openaiResponses, openResponses)).toBe(false);
-		expect(sameWire(chat, openResponses)).toBe(false);
-		expect(sameWire(chat, openaiResponses)).toBe(false);
-
-		// Gemini generateContent and Google interactions are different calls.
-		expect(sameWire(google, googleInteractions)).toBe(false);
-		expect(sameWire(chat, google)).toBe(false);
-		expect(sameWire(chat, googleInteractions)).toBe(false);
-
-		// Anything not proven compatible keeps today's exact-match behavior.
-		expect(sameWire("vendor/a", "vendor/a")).toBe(true);
-		expect(sameWire("vendor/a", "vendor/b")).toBe(false);
-		expect(sameWire("vendor/a", undefined)).toBe(false);
+		const adopted = await adoptTarget(ctx as never, db, family!, "p2");
+		expect(adopted.ok).toBe(true);
+		expect(adopted.adopted).toBe(true);
+		const stored = getStoredChain(db, "deepseek-v4.1-flash");
+		expect(stored?.targets.map((target) => target.providerID)).toEqual([
+			"p1",
+			"p2",
+		]);
+		expect(stored?.targets[1]?.package).toBe(OTHER_PACKAGE);
 	});
 });
 

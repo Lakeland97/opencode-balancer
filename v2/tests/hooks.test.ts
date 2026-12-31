@@ -1,6 +1,17 @@
 import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	setSystemTime,
+	test,
+} from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Context } from "@opencode/plugin/promise/plugin";
+import { Effect } from "effect";
 
 import {
 	getAccount,
@@ -16,12 +27,14 @@ import { saveChain } from "../core/chains";
 import {
 	readCompactPromptTokens,
 	requestBudget,
+	setActiveTurnTrim,
 	setBuffer,
 	setBufferEnforcement,
 	setContextKeep,
 	setContextMode,
 	setLimit,
 	setModelLimit,
+	setToolResultCollapse,
 } from "../core/context";
 import { listEvents } from "../core/events";
 import { setBalancingEnabled } from "../core/priority";
@@ -29,6 +42,15 @@ import { setRebalance, setRebalanceAuto } from "../core/rebalance";
 import { migrate } from "../core/schema";
 import { now } from "../core/time";
 import { invalidateCatalog } from "../server/connectors";
+import { registerDispatch } from "../server/dispatch";
+import { model as dispatchProviderModel } from "../server/dispatch-provider";
+import {
+	DISPATCH_GLOBAL,
+	DISPATCH_HEADER,
+	DISPATCH_KIND_HEADER,
+	type DispatchRuntime,
+	type DispatchTarget,
+} from "../server/dispatch-spec";
 import {
 	balancerTargetsFor,
 	forgetRoutingMemory,
@@ -41,8 +63,16 @@ import { clearLog, readLog } from "../server/log";
 import { noteModelUnavailable } from "../server/model-availability";
 import { setInternetProbe } from "../server/reachability";
 import { markRateLimited } from "../server/request-state";
-import { noteSessionTokens, servedFor } from "../server/route-memory";
+import { createRollingHook } from "../server/rolling";
+import {
+	noteServed,
+	noteSessionTokens,
+	servedEntries,
+	servedFor,
+	servedForSession,
+} from "../server/route-memory";
 import { registerBalancerRpc } from "../server/rpc";
+import { createToolArtifactStore } from "../server/tool-artifacts";
 import { usePinFor } from "../server/use-pin";
 import { writeUse, writeUseWithAuthority } from "../server/writes";
 
@@ -1246,6 +1276,75 @@ describe("two models in one session", () => {
 				providerID: "p1",
 			},
 		]);
+	});
+
+	test("a title call leaves the primary working marker untouched", async () => {
+		const { db, registry } = await twoModels();
+		const sessionID = "legacy-side-marker";
+		const primary = { ...row(sessionID, "alpha-1"), request: newRequest() };
+		await registry["model.request"](primary);
+		const before = servedForSession(db, "alpha-1", sessionID);
+		expect(before).toMatchObject({ providerID: "p1", working: true });
+
+		const success = {
+			...row(sessionID, "alpha-1"),
+			kind: "title",
+			request: newRequest(),
+		};
+		await registry["model.request"](success);
+		await registry["http.request"](success);
+		await registry["http.response"]({
+			agent: "title",
+			kind: "title",
+			model: { id: "alpha-1", providerID: "balancer" },
+			request: success.request,
+			response: new Response("{}", {
+				headers: { "content-type": "application/json" },
+				status: 200,
+			}),
+			sessionID,
+		});
+		expect(servedForSession(db, "alpha-1", sessionID)).toMatchObject({
+			at: before?.at,
+			providerID: "p1",
+			working: true,
+		});
+
+		const original = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response("{}", {
+				status: 503,
+				statusText: "Service Unavailable",
+			})) as unknown as typeof fetch;
+		try {
+			const failure = {
+				...row(sessionID, "alpha-1"),
+				kind: "title",
+				request: newRequest(),
+			};
+			await registry["model.request"](failure);
+			await registry["http.request"](failure);
+			await registry["http.response"]({
+				agent: "title",
+				kind: "title",
+				model: { id: "alpha-1", providerID: "balancer" },
+				request: failure.request,
+				response: new Response("{}", {
+					status: 503,
+					statusText: "Service Unavailable",
+				}),
+				sessionID,
+			});
+		} finally {
+			globalThis.fetch = original;
+		}
+		expect(servedForSession(db, "alpha-1", sessionID)).toMatchObject({
+			at: before?.at,
+			providerID: "p1",
+			working: true,
+		});
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeDefined();
+		expect(readLimitedReason(db, "p1", "a")).toContain("HTTP 503");
 	});
 
 	test("both models the conversation ran are on record, not just the last", async () => {
@@ -3333,6 +3432,823 @@ describe("use pick across concurrent sessions and the active marker", () => {
 			expect(servedFor(db, "alpha-1")?.working).toBe(false);
 		} finally {
 			globalThis.fetch = original;
+		}
+	});
+
+	test("two sessions on the same row keep both providers in use", async () => {
+		const { db, registry } = await setup();
+		const make = (sessionID: string) => ({
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "primary",
+			model: { id: "alpha-1", providerID: "balancer" },
+			request: new Request("https://balancer.invalid/v1/messages", {
+				body: JSON.stringify({ messages: [], model: "alpha-1" }),
+				headers: { "content-type": "application/json" },
+				method: "POST",
+			}),
+			sessionID,
+		});
+
+		const first = make("multi-a");
+		await registry["model.request"](first);
+		expect((first as { baseURL?: string }).baseURL).toBe(
+			"https://p1.invalid/v1",
+		);
+		// p1 is parked so the other conversation binds to p2 while the first
+		// conversation's serving note stays on p1.
+		markRateLimited(db, "p1", "a", 60_000, "busy");
+		const second = make("multi-b");
+		await registry["model.request"](second);
+		expect((second as { baseURL?: string }).baseURL).toBe(
+			"https://p2.invalid/v1",
+		);
+
+		let entries = servedEntries(db);
+		expect(entries).toHaveLength(2);
+		expect(
+			entries.map((entry) => `${entry.sessionID}:${entry.providerID}`).sort(),
+		).toEqual(["multi-a:p1", "multi-b:p2"]);
+		expect(entries.every((entry) => entry.working === true)).toBe(true);
+
+		await registry["http.response"]({
+			agent: "build",
+			kind: "primary",
+			model: { id: "alpha-1", providerID: "balancer" },
+			request: first.request,
+			response: new Response("{}", { status: 200 }),
+			sessionID: "multi-a",
+		});
+
+		entries = servedEntries(db);
+		expect(entries).toHaveLength(2);
+		expect(servedForSession(db, "alpha-1", "multi-a")).toMatchObject({
+			providerID: "p1",
+			working: false,
+		});
+		expect(servedForSession(db, "alpha-1", "multi-b")).toMatchObject({
+			providerID: "p2",
+			working: true,
+		});
+	});
+});
+
+describe("dispatch routing", () => {
+	function dispatchRuntime() {
+		return {
+			failed: () => {},
+			next: async () => undefined,
+			prepare: async () => {
+				throw new Error("not used");
+			},
+			served: () => {},
+		};
+	}
+
+	async function dispatchSetup() {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [
+						{
+							enabled: true,
+							limit: { context: 200_000, output: 4096 },
+							modelID: "deepseek-v4.1-flash",
+							name: "DeepSeek V4.1 Flash",
+							package: PACKAGE,
+							providerID: "p1",
+							settings: { baseURL: "https://p1.invalid/v1" },
+							type: "chat",
+						},
+					],
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		(globalThis as Record<symbol, unknown>)[DISPATCH_GLOBAL] =
+			dispatchRuntime();
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { ctx, db, registry };
+	}
+
+	function targetRequest(headers: Record<string, string>) {
+		return new Request("https://p1.invalid/v1/chat/completions", {
+			body: JSON.stringify({ messages: [], model: "deepseek-v4.1-flash" }),
+			headers,
+			method: "POST",
+		});
+	}
+
+	afterEach(() => {
+		delete (globalThis as Record<symbol, unknown>)[DISPATCH_GLOBAL];
+	});
+
+	test("model.request adds a dispatch token and leaves baseURL alone", async () => {
+		const { registry } = await dispatchSetup();
+		const event = {
+			agent: "build",
+			baseURL: "https://balancer.invalid/v1",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID: "dispatch-1",
+		};
+		await registry["model.request"](event);
+
+		expect(event.baseURL).toBe("https://balancer.invalid/v1");
+		expect(typeof event.headers[DISPATCH_HEADER]).toBe("string");
+		expect(event.headers[DISPATCH_HEADER]?.length).toBeGreaterThan(0);
+		expect(event.headers[DISPATCH_KIND_HEADER]).toBe("chat");
+		// The target credential is not applied to the virtual request; the
+		// dispatch provider signs the target it builds.
+		expect(event.headers.authorization).toBeUndefined();
+	});
+
+	test("http.request skips retargeting and strips dispatch headers", async () => {
+		const { registry } = await dispatchSetup();
+		const event = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID: "dispatch-2",
+		};
+		await registry["model.request"](event);
+		const token = event.headers[DISPATCH_HEADER];
+		const request = targetRequest({
+			[DISPATCH_HEADER]: token!,
+			[DISPATCH_KIND_HEADER]: "chat",
+			authorization: "Bearer target-key",
+			"x-opencode-session-id": "sess",
+		});
+		const before = await request.clone().text();
+
+		await registry["http.request"]({
+			agent: "build",
+			kind: "chat",
+			model: BALANCER,
+			request,
+			sessionID: "dispatch-2",
+		});
+
+		expect(request.url).toBe("https://p1.invalid/v1/chat/completions");
+		expect(await request.clone().text()).toBe(before);
+		expect(request.headers.get(DISPATCH_HEADER)).toBeNull();
+		expect(request.headers.get(DISPATCH_KIND_HEADER)).toBeNull();
+		// The target's own credential is left intact.
+		expect(request.headers.get("authorization")).toBe("Bearer target-key");
+	});
+
+	test("dispatch http.request applies compact-mode threshold trim", async () => {
+		const { db, registry } = await dispatchSetup();
+		setContextMode(db, "compact");
+		setModelLimit(db, "deepseek-v4.1-flash", "5k");
+		const modelRequest = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID: "dispatch-trim",
+		};
+		await registry["model.request"](modelRequest);
+		const token = modelRequest.headers[DISPATCH_HEADER]!;
+		const filler = (label: string) => label + "x".repeat(8_000);
+		const messages = [
+			{ content: filler("one"), role: "user" },
+			{ content: filler("two"), role: "assistant" },
+			{ content: filler("three"), role: "user" },
+			{ content: filler("four"), role: "assistant" },
+			{ content: filler("five"), role: "user" },
+			{ content: filler("six"), role: "assistant" },
+		];
+		const hookEvent = {
+			agent: "build",
+			kind: "chat",
+			model: BALANCER,
+			request: new Request("https://p1.invalid/v1/chat/completions", {
+				body: JSON.stringify({
+					messages,
+					model: "deepseek-v4.1-flash",
+				}),
+				headers: {
+					[DISPATCH_HEADER]: token,
+					[DISPATCH_KIND_HEADER]: "chat",
+					authorization: "Bearer target-key",
+					"content-type": "application/json",
+				},
+				method: "POST",
+			}),
+			sessionID: "dispatch-trim",
+		};
+
+		await registry["http.request"](hookEvent);
+
+		const trimmed = hookEvent.request;
+		expect(trimmed.url).toBe("https://p1.invalid/v1/chat/completions");
+		expect(trimmed.headers.get(DISPATCH_HEADER)).toBeNull();
+		expect(trimmed.headers.get(DISPATCH_KIND_HEADER)).toBeNull();
+		expect(trimmed.headers.get("authorization")).toBe("Bearer target-key");
+		const parsed = (await trimmed.clone().json()) as {
+			messages: unknown[];
+			model: string;
+		};
+		expect(parsed.model).toBe("deepseek-v4.1-flash");
+		expect(parsed.messages.length).toBeGreaterThan(0);
+		expect(parsed.messages.length).toBeLessThan(messages.length);
+	});
+
+	test("sticky selection prefers the last answered target across protocols", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		saveAccount(db, "p2", "a", apiAuth("sk-2"));
+		const registry: Record<string, HookCallback> = {};
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [
+						{
+							enabled: true,
+							limit: { context: 200_000, output: 4096 },
+							modelID: "deepseek-v4.1-flash",
+							name: "DeepSeek V4.1 Flash",
+							package: PACKAGE,
+							providerID: "p1",
+							settings: { baseURL: "https://p1.invalid/v1" },
+							type: "chat",
+						},
+						{
+							enabled: true,
+							limit: { context: 200_000, output: 4096 },
+							modelID: "deepseek-v4.1-flash",
+							name: "DeepSeek V4.1 Flash",
+							package: "@opencode/ai/providers/anthropic-compatible",
+							providerID: "p2",
+							settings: { baseURL: "https://p2.invalid/v1" },
+							type: "chat",
+						},
+					],
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		const dispatch = await registerDispatch({
+			ctx: ctx as unknown as Context,
+			db,
+		});
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		// p2 answered last, so the row starts there even though p1 comes first in
+		// the order, and the token must name p2's protocol.
+		noteServed(db, "deepseek-v4.1-flash", {
+			alias: "a",
+			modelID: "deepseek-v4.1-flash",
+			providerID: "p2",
+		});
+		const event = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID: "sticky-dispatch",
+		};
+		await registry["model.request"](event);
+		const token = event.headers[DISPATCH_HEADER]!;
+		const runtime = (globalThis as Record<symbol, DispatchRuntime>)[
+			DISPATCH_GLOBAL
+		]!;
+		const target = await runtime.prepare({
+			request: targetRequest({}) as never,
+			token,
+		});
+		expect(target.route.providerID).toBe("p2");
+		expect(target.packageName).toBe(
+			"@opencode/ai/providers/anthropic-compatible",
+		);
+		await dispatch.dispose();
+	});
+
+	test("an all-limited single target keeps its park and idle marker across retries", async () => {
+		const { db, registry } = await dispatchSetup();
+		markRateLimited(db, "p1", "a", 60_000, "HTTP 429 free limit exceeded");
+		const parked = getAccount(db, "p1", "a")?.rateLimitedUntil;
+		expect(parked).toBeDefined();
+		const row = (sessionID: string) => ({
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID,
+		});
+
+		const first = row("dispatch-parked-1");
+		await registry["model.request"](first);
+		// Routing still sends a target rather than leaving the call at the stub,
+		// but the parked credential must not look unlimited or working before an
+		// answer arrives.
+		expect(typeof first.headers[DISPATCH_HEADER]).toBe("string");
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBe(parked);
+		expect(readLimitedReason(db, "p1", "a")).toBe(
+			"HTTP 429 free limit exceeded",
+		);
+		expect(servedFor(db, "deepseek-v4.1-flash")).toBeUndefined();
+
+		// The host re-enters model.request on the next retry: the marker must not
+		// flip back to working/unlimited just because the parked target was tried.
+		const second = row("dispatch-parked-2");
+		await registry["model.request"](second);
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBe(parked);
+		expect(readLimitedReason(db, "p1", "a")).toBe(
+			"HTTP 429 free limit exceeded",
+		);
+		expect(servedFor(db, "deepseek-v4.1-flash")).toBeUndefined();
+	});
+
+	test("http.response parks a dispatch failure without replacing it", async () => {
+		const { db, registry } = await dispatchSetup();
+		const event = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID: "dispatch-3",
+		};
+		await registry["model.request"](event);
+		const request = targetRequest({
+			[DISPATCH_HEADER]: event.headers[DISPATCH_HEADER]!,
+			[DISPATCH_KIND_HEADER]: "chat",
+		});
+		await registry["http.request"]({
+			agent: "build",
+			kind: "chat",
+			model: BALANCER,
+			request,
+			sessionID: "dispatch-3",
+		});
+		const response = new Response("{}", {
+			status: 429,
+			statusText: "Too Many Requests",
+		});
+		const responseEvent = {
+			agent: "build",
+			kind: "chat",
+			model: BALANCER,
+			request,
+			response,
+			sessionID: "dispatch-3",
+		};
+
+		await registry["http.response"](responseEvent);
+
+		expect(responseEvent.response).toBe(response);
+		expect(responseEvent.response.status).toBe(429);
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeDefined();
+	});
+
+	test("a title dispatch call leaves the primary working marker untouched", async () => {
+		const { ctx, db, registry } = await dispatchSetup();
+		const sessionID = "dispatch-side-marker";
+		const primary = {
+			agent: "build",
+			headers: {} as Record<string, string>,
+			kind: "chat",
+			model: BALANCER,
+			sessionID,
+		};
+		await registry["model.request"](primary);
+		const before = servedForSession(db, "deepseek-v4.1-flash", sessionID);
+		expect(before).toMatchObject({ providerID: "p1", working: true });
+
+		const dispatch = await registerDispatch({
+			ctx: ctx as unknown as Context,
+			db,
+		});
+		try {
+			const live = (globalThis as Record<symbol, DispatchRuntime>)[
+				DISPATCH_GLOBAL
+			]!;
+			const target = {
+				familyKey: "deepseek-v4.1-flash",
+				route: {
+					account: getAccount(db, "p1", "a"),
+					available: true,
+					baseURL: "https://p1.invalid/v1",
+					modelID: "deepseek-v4.1-flash",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+			} as unknown as DispatchTarget;
+
+			const titleSuccess = {
+				agent: "title",
+				headers: {} as Record<string, string>,
+				kind: "title",
+				model: BALANCER,
+				sessionID,
+			};
+			await registry["model.request"](titleSuccess);
+			live.served({
+				target,
+				token: titleSuccess.headers[DISPATCH_HEADER]!,
+			});
+			expect(
+				servedForSession(db, "deepseek-v4.1-flash", sessionID),
+			).toMatchObject({
+				at: before?.at,
+				providerID: "p1",
+				working: true,
+			});
+
+			const titleFailure = {
+				agent: "title",
+				headers: {} as Record<string, string>,
+				kind: "title",
+				model: BALANCER,
+				sessionID,
+			};
+			await registry["model.request"](titleFailure);
+			live.failed({
+				error: { reason: { message: "limited", retryAfterMs: 5_000 } },
+				target,
+				token: titleFailure.headers[DISPATCH_HEADER]!,
+			});
+			expect(
+				servedForSession(db, "deepseek-v4.1-flash", sessionID),
+			).toMatchObject({
+				at: before?.at,
+				providerID: "p1",
+				working: true,
+			});
+			expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeDefined();
+		} finally {
+			await dispatch.dispose();
+		}
+	});
+});
+
+describe("a parked last-chance target", () => {
+	async function setup() {
+		const db = freshDb();
+		const registry: Record<string, HookCallback> = {};
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [
+						{
+							enabled: true,
+							limit: { context: 200_000, output: 4096 },
+							modelID: "deepseek-v4.1-flash",
+							name: "DeepSeek V4.1 Flash",
+							package: PACKAGE,
+							providerID: "p1",
+							settings: { baseURL: "https://p1.invalid/v1" },
+							type: "chat",
+						},
+					],
+				}),
+			},
+			session: {
+				hook: async (name: string, callback: HookCallback) => {
+					registry[name] = callback;
+					return { dispose: async () => {} };
+				},
+			},
+		};
+		saveAccount(db, "p1", "a", apiAuth("sk-1"));
+		setBalancingEnabled(db, true);
+		invalidateCatalog();
+		await registerHooks({ ctx: ctx as unknown as Context, db });
+		return { db, registry };
+	}
+
+	const row = (sessionID: string) => ({
+		agent: "build",
+		headers: {} as Record<string, string>,
+		kind: "primary",
+		model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+		request: new Request("https://balancer.invalid/v1/chat/completions", {
+			body: JSON.stringify({ messages: [], model: "deepseek-v4.1-flash" }),
+			headers: { "content-type": "application/json" },
+			method: "POST",
+		}),
+		sessionID,
+	});
+
+	test("a quota refusal stays limited and idle on retry, then clears on an answer", async () => {
+		const { db, registry } = await setup();
+		const first = row("parked-flip-1");
+		await registry["model.request"](first);
+		expect(servedFor(db, "deepseek-v4.1-flash")).toMatchObject({
+			providerID: "p1",
+			working: true,
+		});
+		await registry["http.request"](first);
+		expect(first.request.headers.get("authorization")).toBe("Bearer sk-1");
+
+		await registry["http.response"]({
+			...first,
+			response: new Response("free limit exceeded", {
+				status: 429,
+				statusText: "Too Many Requests",
+			}),
+		});
+		const parked = getAccount(db, "p1", "a")?.rateLimitedUntil;
+		expect(parked).toBeDefined();
+		expect(readLimitedReason(db, "p1", "a")).toContain("HTTP 429");
+		expect(servedFor(db, "deepseek-v4.1-flash")?.working).toBe(false);
+
+		// Host re-enters model.request with the only target parked: last-chance
+		// routing still reaches p1, but must not clear the park or claim working.
+		const second = row("parked-flip-2");
+		await registry["model.request"](second);
+		expect(second.headers.authorization).toBe("Bearer sk-1");
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBe(parked);
+		expect(readLimitedReason(db, "p1", "a")).toContain("HTTP 429");
+		expect(servedFor(db, "deepseek-v4.1-flash")?.working).not.toBe(true);
+
+		// The HTTP retry for that same parked binding keeps the park too.
+		await registry["http.request"](second);
+		expect(second.request.headers.get("authorization")).toBe("Bearer sk-1");
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBe(parked);
+		expect(servedFor(db, "deepseek-v4.1-flash")?.working).not.toBe(true);
+
+		// A successful answer is what marks the row served and clears the park.
+		await registry["http.response"]({
+			...second,
+			response: new Response("{}", {
+				headers: { "content-type": "application/json" },
+				status: 200,
+			}),
+		});
+		expect(getAccount(db, "p1", "a")?.rateLimitedUntil).toBeUndefined();
+		expect(readLimitedReason(db, "p1", "a")).toBeUndefined();
+		expect(servedFor(db, "deepseek-v4.1-flash")).toMatchObject({
+			alias: "a",
+			providerID: "p1",
+			working: false,
+		});
+	});
+});
+
+describe("context across a protocol boundary", () => {
+	function sized(role: string, tokens: number, id: string) {
+		return {
+			content: [{ text: "x".repeat(tokens * 4), type: "text" }],
+			id,
+			role,
+		};
+	}
+
+	test("cross-protocol target receives the context-hook-trimmed request", async () => {
+		const db = freshDb();
+		setContextMode(db, "trim");
+		setLimit(db, "0.4");
+		setBufferEnforcement(db, "necessary");
+		const hook = createRollingHook({
+			db,
+			recordLog: () => {},
+			resolve: () => [
+				{ context: 1_000, familyKey: "deepseek-v4.1-flash", providerID: "p1" },
+			],
+		});
+		const original = [
+			sized("user", 80, "u1"),
+			sized("assistant", 80, "a1"),
+			sized("user", 80, "u2"),
+			sized("assistant", 80, "a2"),
+			sized("user", 80, "u3"),
+			sized("assistant", 80, "a3"),
+			sized("user", 80, "u4"),
+		];
+		const contextEvent = {
+			messages: original.map((message) => ({ ...message })),
+			model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+			sessionID: "cross-protocol",
+			system: [],
+			tools: {},
+		};
+		expect(await hook(contextEvent as never)).toBe(true);
+		const trimmed = contextEvent.messages as typeof original;
+		expect(trimmed.length).toBeLessThan(original.length);
+
+		// The dispatch target speaks another package. Its body builder must see
+		// exactly the canonical messages the context hook left behind.
+		let seenMessages: unknown;
+		const targetModel = {
+			id: "deepseek-v4.1-flash",
+			provider: "fake",
+			route: {
+				body: {
+					from: (request: { messages?: unknown }) =>
+						Effect.sync(() => {
+							seenMessages = request.messages;
+							return { messages: request.messages };
+						}),
+					schema: {},
+				},
+				prepareTransport: () => Effect.succeed({}),
+				streamPrepared: () => Effect.succeed({}),
+			},
+		};
+		const fakeRuntime = {
+			failed: () => {},
+			next: async () => undefined,
+			prepare: async () => ({
+				familyKey: "deepseek-v4.1-flash",
+				model: targetModel,
+				packageName: "@opencode/ai/providers/anthropic-compatible",
+				request: contextEvent,
+				route: {
+					account: { alias: "a", providerID: "p1" },
+					baseURL: "https://p1.invalid/v1",
+					modelID: "deepseek-v4.1-flash",
+					package: "@opencode/ai/providers/anthropic-compatible",
+					providerID: "p1",
+				},
+			}),
+			served: () => {},
+		};
+		(globalThis as Record<symbol, unknown>)[DISPATCH_GLOBAL] = fakeRuntime;
+		const api = dispatchProviderModel("deepseek-v4.1-flash", {}).api;
+		const canonical = {
+			http: { headers: { [DISPATCH_HEADER]: "token" } },
+			messages: trimmed,
+			model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+			system: [],
+			tools: [],
+		};
+		const body = (await Effect.runPromise(
+			api.protocol.body.from(canonical as never),
+		)) as { messages: unknown };
+		expect(seenMessages).toBe(trimmed);
+		expect(body.messages).toBe(trimmed);
+		delete (globalThis as Record<symbol, unknown>)[DISPATCH_GLOBAL];
+	});
+
+	test("cross-protocol target receives the collapsed tool result through dispatch", async () => {
+		const db = freshDb();
+		setContextMode(db, "rolling");
+		setLimit(db, "0.2");
+		setBufferEnforcement(db, "necessary");
+		setContextKeep(db, "0.05");
+		setActiveTurnTrim(db, true);
+		setToolResultCollapse(db, true);
+		const root = mkdtempSync(join(tmpdir(), "balancer-hooks-collapse-"));
+		try {
+			const hook = createRollingHook({
+				artifacts: createToolArtifactStore({ root }),
+				db,
+				recordLog: () => {},
+				resolve: () => [
+					{
+						context: 1_000_000,
+						familyKey: "deepseek-v4.1-flash",
+						providerID: "p1",
+					},
+				],
+			});
+			const big = (tokens: number) => "x".repeat(tokens * 4);
+			const long = big(150);
+			const original = [
+				{
+					content: [{ text: big(40), type: "text" }],
+					id: "u1",
+					role: "user",
+				},
+				{
+					content: [{ id: "t1", input: {}, name: "read", type: "tool-call" }],
+					id: "c1",
+					role: "assistant",
+				},
+				{
+					content: [
+						{
+							id: "t1",
+							name: "read",
+							result: { type: "text", value: long },
+							type: "tool-result",
+						},
+					],
+					id: "r1",
+					role: "tool",
+				},
+				{
+					content: [{ id: "t2", input: {}, name: "read", type: "tool-call" }],
+					id: "c2",
+					role: "assistant",
+				},
+				{
+					content: [
+						{
+							id: "t2",
+							name: "read",
+							result: { type: "text", value: long },
+							type: "tool-result",
+						},
+					],
+					id: "r2",
+					role: "tool",
+				},
+			];
+			const contextEvent = {
+				messages: original.map((message) => structuredClone(message)),
+				model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+				sessionID: "cross-protocol-collapse",
+				system: [],
+				tools: {},
+			};
+			expect(await hook(contextEvent as never)).toBe(true);
+			const collapsed = contextEvent.messages as unknown as {
+				content: { result: { type: string; value: unknown } }[];
+				role: string;
+			}[];
+			const toolMessages = collapsed.filter(
+				(message) => message.role === "tool",
+			);
+			expect(toolMessages).toHaveLength(2);
+			for (const message of toolMessages) {
+				const part = message.content[0];
+				expect(part?.result.type).toBe("text");
+				const stub = part?.result.value;
+				expect(typeof stub).toBe("string");
+				expect(stub).toContain(root);
+				expect(stub).toContain(
+					"[balancer] active-turn trim saved this tool result",
+				);
+			}
+			expect(JSON.stringify(collapsed)).not.toContain(long);
+
+			// The collapsed canonical messages reach a different package's body
+			// builder unchanged through the dispatch provider.
+			let seenMessages: unknown;
+			const targetModel = {
+				id: "deepseek-v4.1-flash",
+				provider: "fake",
+				route: {
+					body: {
+						from: (request: { messages?: unknown }) =>
+							Effect.sync(() => {
+								seenMessages = request.messages;
+								return { messages: request.messages };
+							}),
+						schema: {},
+					},
+					prepareTransport: () => Effect.succeed({}),
+					streamPrepared: () => Effect.succeed({}),
+				},
+			};
+			const fakeRuntime = {
+				failed: () => {},
+				next: async () => undefined,
+				prepare: async () => ({
+					familyKey: "deepseek-v4.1-flash",
+					model: targetModel,
+					packageName: "@opencode/ai/providers/anthropic-compatible",
+					request: contextEvent,
+					route: {
+						account: { alias: "a", providerID: "p1" },
+						baseURL: "https://p1.invalid/v1",
+						modelID: "deepseek-v4.1-flash",
+						package: "@opencode/ai/providers/anthropic-compatible",
+						providerID: "p1",
+					},
+				}),
+				served: () => {},
+			};
+			(globalThis as Record<symbol, unknown>)[DISPATCH_GLOBAL] = fakeRuntime;
+			try {
+				const api = dispatchProviderModel("deepseek-v4.1-flash", {}).api;
+				const canonical = {
+					http: { headers: { [DISPATCH_HEADER]: "token" } },
+					messages: collapsed,
+					model: { id: "deepseek-v4.1-flash", providerID: "balancer" },
+					system: [],
+					tools: [],
+				};
+				const body = (await Effect.runPromise(
+					api.protocol.body.from(canonical as never),
+				)) as { messages: unknown };
+				expect(seenMessages).toEqual(collapsed);
+				expect(body.messages).toEqual(collapsed);
+				expect(JSON.stringify(body)).not.toContain(long);
+			} finally {
+				delete (globalThis as Record<symbol, unknown>)[DISPATCH_GLOBAL];
+			}
+		} finally {
+			rmSync(root, { force: true, recursive: true });
 		}
 	});
 });

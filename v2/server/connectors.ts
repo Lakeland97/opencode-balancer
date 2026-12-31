@@ -2,11 +2,9 @@ import type { Database } from "bun:sqlite";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import { listAccounts } from "../core/accounts";
 import {
+	LEGACY_STORED_SUFFIXES,
 	listStoredChains,
-	sameWire,
-	wireFamilyOf,
-	wireGroupTag,
-	wireLabelTag,
+	type StoredChain,
 } from "../core/chains";
 import {
 	clearUnknownWindowFallback,
@@ -17,6 +15,7 @@ import {
 } from "../core/context";
 import { isFreeModel, modelFamily, normalizeModel } from "../core/models";
 import { providerOrder } from "../core/priority";
+import { DISPATCH_PACKAGE } from "./dispatch-spec";
 import {
 	cachedRemoteModels,
 	type RemoteModel,
@@ -89,6 +88,14 @@ export type FamilyRoute = {
 		/** The provider's own name for that free spelling, when it published one. */
 		name?: string;
 		output?: number;
+		/**
+		 * The package the free spelling is encoded with.
+		 *
+		 * A free sibling may be published by a different package than the paid
+		 * route (a provider can expose its free tier only on another wire), so
+		 * routing must carry this rather than reuse the paid route's package.
+		 */
+		package: string;
 	};
 	/** Candidate class within an automatic row, for tests and UI ordering. */
 	candidateClass?: number;
@@ -183,7 +190,43 @@ function freeVariantOf(
 		modelID: record.modelID,
 		name: record.name,
 		output: record.output,
+		package: record.package,
 	};
+}
+
+/**
+ * A stable order for free spellings the provider publishes more than once.
+ *
+ * The order must not be the host's listing order: two of them can speak
+ * different packages, and the request is encoded with whichever one this picks.
+ * Package then model id is fixed, so a filtered model list and a refreshed
+ * catalogue choose the same spelling.
+ */
+function compareFreeSiblings(left: CatalogRecord, right: CatalogRecord) {
+	if (left.package !== right.package) {
+		return left.package < right.package ? -1 : 1;
+	}
+	if (left.modelID !== right.modelID) {
+		return left.modelID < right.modelID ? -1 : 1;
+	}
+	return 0;
+}
+
+/**
+ * The free spelling a paid route should carry, preferring the paid route's own
+ * package and otherwise the first in the fixed comparator order.
+ */
+function pickFreeSibling(
+	candidates: readonly CatalogRecord[] | undefined,
+	paidPackage: string | undefined,
+): CatalogRecord | undefined {
+	if (!candidates || candidates.length === 0) return undefined;
+	const sorted = candidates.slice().sort(compareFreeSiblings);
+	if (paidPackage !== undefined) {
+		const exact = sorted.find((record) => record.package === paidPackage);
+		if (exact) return exact;
+	}
+	return sorted[0];
 }
 
 /**
@@ -207,12 +250,6 @@ function preferredSpelling(
 	const breadth = (modelID: string) =>
 		namespaces.get(modelID.split("/")[0] ?? "")?.size ?? 1;
 	return breadth(incoming.modelID) > breadth(held.modelID);
-}
-
-/** Distinguishes rows that exist in more than one wire format. */
-function labelSuffix(pkg: string) {
-	const tag = wireLabelTag(pkg);
-	return tag ? ` (${tag})` : "";
 }
 
 /** Where a route's window came from; absent means the same as `unknown`. */
@@ -657,17 +694,20 @@ function nodeFallbackInfo(record: CatalogRecord): NodeInfo {
 	};
 }
 
-function wireTagPart(packageName: string) {
-	const tag = wireGroupTag(packageName);
-	return tag ? `-${tag}` : "";
-}
-
+/**
+ * One group per exposed model family, whatever package each record speaks.
+ *
+ * The family is the user's unit ("Claude Opus 4.8"), not the wire format; a row
+ * holding chat, messages, responses, and Vercel targets is the point of the
+ * dispatch provider, so the package must not take part in the key.
+ */
 function groupKeyOf(record: CatalogRecord) {
-	return `${record.info.groupStem}${wireTagPart(record.package)}`;
+	return record.info.groupStem;
 }
 
+/** Sibling variants share an exposed root, regardless of their packages. */
 function siblingKeyOf(group: Group) {
-	return `${group.familyRoot.join("-")}|${wireFamilyOf(group.package)}`;
+	return group.familyRoot.join("-");
 }
 
 function makeGroup(record: CatalogRecord): Group {
@@ -724,7 +764,7 @@ function buildRoutesForGroup(
 				chosen = candidate;
 			}
 		}
-		const freeRecord = free[0];
+		const freeRecord = pickFreeSibling(free, chosen?.package);
 		if (chosen) {
 			const freeVariant = freeVariantOf(freeRecord);
 			routes.push({
@@ -907,9 +947,6 @@ function mergeByTitle(groups: Map<string, Group>) {
 		const price = rowPriceTags(group.routes);
 		let target: string | undefined;
 		for (const [candidateKey, candidate] of kept) {
-			if (wireFamilyOf(candidate.package) !== wireFamilyOf(group.package)) {
-				continue;
-			}
 			if (normalizeModel(candidate.label) !== title) continue;
 			if (rowPriceTags(candidate.routes) !== price) continue;
 			target = candidateKey;
@@ -1212,13 +1249,126 @@ function rowOutput(targets: readonly FamilyRoute[]): number {
 }
 
 /**
+ * The key a stored chain contributes to.
+ *
+ * A row stored before v3 may carry the old wire-format suffix, and the loader
+ * cannot know whether `foo-anthropic` was a suffix or the user's own name. The
+ * v3 migration marks only the rows that existed then, so this strips a suffix
+ * only when that marker says it was one; everything else keeps its key.
+ */
+function storedRowKey(
+	alias: ReadonlyMap<string, string>,
+	chain: StoredChain,
+): string {
+	const folded = chain.legacyKey
+		? stripLegacyStoredSuffix(chain.familyKey)
+		: undefined;
+	return alias.get(chain.familyKey) ?? folded ?? chain.familyKey;
+}
+
+/** The one suffix resolver, migration-only; never used to group live records. */
+function stripLegacyStoredSuffix(key: string): string | undefined {
+	for (const suffix of LEGACY_STORED_SUFFIXES) {
+		if (key.endsWith(suffix) && key.length > suffix.length) {
+			return key.slice(0, -suffix.length);
+		}
+	}
+	const packaged = /-package-[a-z0-9]+(?:-[a-z0-9]+)*$/.exec(key);
+	if (packaged && packaged.index > 0) return key.slice(0, packaged.index);
+	return undefined;
+}
+
+/**
+ * The canonical exact key first, then a fixed string order. Never the order the
+ * database happened to return, so two runs union the same row the same way.
+ */
+function compareStoredChains(rowKey: string) {
+	return (left: StoredChain, right: StoredChain) => {
+		const leftExact = left.familyKey === rowKey ? 0 : 1;
+		const rightExact = right.familyKey === rowKey ? 0 : 1;
+		if (leftExact !== rightExact) return leftExact - rightExact;
+		if (left.familyKey === right.familyKey) return 0;
+		return left.familyKey < right.familyKey ? -1 : 1;
+	};
+}
+
+/**
+ * One stored target as a route, carrying the target's own package.
+ *
+ * The row's package is only a fallback for rows written before v3: a chain may
+ * mix packages now, and resolving the row's package for every hop is what used
+ * to make a mixed row impossible.
+ */
+function storedTargetRoute(input: {
+	byRef: ReadonlyMap<string, ModelRecord>;
+	chain: StoredChain;
+	freeSiblings: ReadonlyMap<string, readonly CatalogRecord[]>;
+	listedByRef: ReadonlyMap<string, RemoteModel>;
+	target: {
+		baseURL: string;
+		modelID: string;
+		package?: string;
+		providerID: string;
+	};
+}): FamilyRoute {
+	const { byRef, chain, freeSiblings, listedByRef, target } = input;
+	const record = byRef.get(`${target.providerID}:${target.modelID}`);
+	const listed = listedByRef.get(`${target.providerID}:${target.modelID}`);
+	const packageName = target.package ?? chain.package;
+	// The stored id may be paid while the credential serving it is told to
+	// spend nothing, in which case the provider's free spelling is what is
+	// sent. Carry it on the target so routing can swap it in. The lookup is the
+	// free-stripped group stem, so a stored 1214 target pairs with the
+	// provider's 1214 free sibling rather than the base family's, and the paid
+	// package picks the sibling that speaks it when the provider publishes more
+	// than one.
+	const targetFree = record
+		? isFreeModel({ cost: record.cost, modelID: target.modelID })
+		: isFreeID(target.modelID);
+	const stem = stripTrailingFreeTokens(tokenize(target.modelID)).join("-");
+	const sibling =
+		!targetFree && stem
+			? pickFreeSibling(
+					freeSiblings.get(`${target.providerID}:${stem}`),
+					packageName,
+				)
+			: undefined;
+	const freeVariant = freeVariantOf(sibling);
+	const context = listed?.context ?? record?.limit?.context;
+	const contextSource: ContextSource = listed
+		? listed.context
+			? "published"
+			: "unknown"
+		: record?.limit?.context
+			? "declared"
+			: "unknown";
+	return {
+		available: Boolean(record ?? listed),
+		baseURL: stripTrailingSlash(target.baseURL),
+		context,
+		contextSource,
+		free: record
+			? isFreeModel({ cost: record.cost, modelID: target.modelID })
+			: undefined,
+		...(freeVariant ? { freeVariant } : {}),
+		modelID: target.modelID,
+		name: listed?.name ?? record?.name ?? target.modelID,
+		output: listed?.output ?? record?.limit?.output,
+		package: packageName,
+		providerID: target.providerID,
+		variants: (record?.variants ?? []) as Variant[],
+	};
+}
+
+/**
  * Groups every connector's models into families, so
  * `deepseek/deepseek-v4.1-flash` and `deepseek-v4.1-flash` collapse into one
  * picker row that can route to either connector.
  *
- * A family never mixes wire formats: routing rewrites only the body's `model`
- * field, so a request shape built for one package must not reach a provider
- * speaking another. Families that exist in two formats become two rows.
+ * A family is the exposed model, not its wire format. A row may hold routes
+ * that speak different protocols; each route carries its own package and the
+ * dispatcher encodes the request with that package. Two spellings of one model
+ * therefore share a row instead of becoming one row per protocol.
  *
  * Only providers the balancer has accounts for are connectors: anything else is
  * somebody else's to bill.
@@ -1418,11 +1568,13 @@ export async function loadCatalog(
 	// free marker. Which one is sent is a per-credential decision, so the row
 	// carries the free spelling alongside the paid one and routing picks between
 	// them; a credential told to spend nothing is pointed at the sibling.
-	const freeSiblings = new Map<string, CatalogRecord>();
+	const freeSiblings = new Map<string, CatalogRecord[]>();
 	for (const record of allRecords) {
 		if (!record.free) continue;
-		const key = `${record.providerID}:${record.info.groupStem}:${wireFamilyOf(record.package)}`;
-		if (!freeSiblings.has(key)) freeSiblings.set(key, record);
+		const key = `${record.providerID}:${record.info.groupStem}`;
+		const list = freeSiblings.get(key) ?? [];
+		list.push(record);
+		freeSiblings.set(key, list);
 	}
 
 	const groups = new Map<string, Group>();
@@ -1457,8 +1609,7 @@ export async function loadCatalog(
 			const declared = declaredRecords.find(
 				(candidate) =>
 					candidate.providerID === providerID &&
-					candidate.modelID === record.modelID &&
-					sameWire(candidate.package, record.package),
+					candidate.modelID === record.modelID,
 			);
 			if (declared) {
 				// The provider's own entry replaces the host's record for this id,
@@ -1523,7 +1674,7 @@ export async function loadCatalog(
 		families.push({
 			exactRoutes: group.routes.slice(),
 			key,
-			name: `${group.label}${labelSuffix(group.package)}`,
+			name: group.label,
 			package: group.package,
 			routes: candidates,
 			targets: candidates,
@@ -1553,86 +1704,70 @@ export async function loadCatalog(
 		}
 	}
 
-	for (const chain of listStoredChains(db)) {
-		if (chain.targets.length === 0) continue;
-		const targets: FamilyRoute[] = chain.targets.map((target) => {
-			const record = byRef.get(`${target.providerID}:${target.modelID}`);
-			const listed = listedByRef.get(`${target.providerID}:${target.modelID}`);
-			// The stored id may be paid while the credential serving it is told to
-			// spend nothing, in which case the provider's free spelling is what is
-			// sent. Carry it on the target so routing can swap it in. The lookup
-			// is the free-stripped group stem, so a stored 1214 target pairs with
-			// the provider's 1214 free sibling rather than the base family's.
-			const targetFree = record
-				? isFreeModel({ cost: record.cost, modelID: target.modelID })
-				: isFreeID(target.modelID);
-			const stem = stripTrailingFreeTokens(tokenize(target.modelID)).join("-");
-			const sibling =
-				!targetFree && stem
-					? freeSiblings.get(
-							`${target.providerID}:${stem}:${wireFamilyOf(
-								record?.package ?? chain.package,
-							)}`,
-						)
-					: undefined;
-			const freeVariant = freeVariantOf(sibling);
-			const context = listed?.context ?? record?.limit?.context;
-			const contextSource: ContextSource = listed
-				? listed.context
-					? "published"
-					: "unknown"
-				: record?.limit?.context
-					? "declared"
-					: "unknown";
-			return {
-				available: Boolean(record ?? listed),
-				baseURL: stripTrailingSlash(target.baseURL),
-				context,
-				contextSource,
-				free: record
-					? isFreeModel({ cost: record.cost, modelID: target.modelID })
-					: undefined,
-				...(freeVariant ? { freeVariant } : {}),
-				modelID: target.modelID,
-				name: listed?.name ?? record?.name ?? target.modelID,
-				output: listed?.output ?? record?.limit?.output,
-				package: chain.package,
-				providerID: target.providerID,
-				variants: (record?.variants ?? []) as Variant[],
-			};
-		});
-		const name = `${chain.label}${labelSuffix(chain.package)}`;
-		// A chain stored before a spelling was folded still names the family by
-		// its old key (`claude-opus-4-8`); the row it belongs to now lives under
-		// the folded one (`claude-opus-4.8`), so follow the alias rather than
-		// listing the same model twice.
-		const rowKey = merged.alias.get(chain.familyKey) ?? chain.familyKey;
-		const existing = families.find((family) => family.key === rowKey);
-		const variants = canonicalVariants(
-			targets.map((target) => [...(target.variants ?? [])]),
-		);
-
-		if (existing) {
-			existing.name = name;
-			existing.package = chain.package;
-			existing.stored = true;
-			existing.targets = targets;
-			existing.variants = variants;
-			continue;
+	const storedChains = listStoredChains(db);
+	if (storedChains.length > 0) {
+		const byRowKey = new Map<string, StoredChain[]>();
+		for (const chain of storedChains) {
+			if (chain.targets.length === 0) continue;
+			const rowKey = storedRowKey(merged.alias, chain);
+			const list = byRowKey.get(rowKey) ?? [];
+			list.push(chain);
+			byRowKey.set(rowKey, list);
 		}
-
-		families.push({
-			exactRoutes: [],
-			key: chain.familyKey,
-			name,
-			package: chain.package,
-			routes: [],
-			stored: true,
-			targets,
-			variants,
-		});
-		const head = byRef.get(`${targets[0].providerID}:${targets[0].modelID}`);
-		if (head) sources.set(chain.familyKey, head);
+		for (const [rowKey, chains] of byRowKey) {
+			// A row stored before a spelling was folded still names the family by
+			// its old key (`claude-opus-4-8`); the row it belongs to now lives
+			// under the folded one (`claude-opus-4.8`), so both chains feed one
+			// family. The canonical exact key is the base; the rest append in a
+			// fixed order, and a repeated provider+model keeps the base entry.
+			const ordered = chains.slice().sort(compareStoredChains(rowKey));
+			const base = ordered[0];
+			if (!base) continue;
+			const targets: FamilyRoute[] = [];
+			const seenTargets = new Set<string>();
+			for (const chain of ordered) {
+				for (const target of chain.targets) {
+					const targetKey = `${target.providerID}\u0000${target.modelID}`;
+					if (seenTargets.has(targetKey)) continue;
+					seenTargets.add(targetKey);
+					targets.push(
+						storedTargetRoute({
+							byRef,
+							chain,
+							freeSiblings,
+							listedByRef,
+							target,
+						}),
+					);
+				}
+			}
+			if (targets.length === 0) continue;
+			const name = base.label;
+			const variants = canonicalVariants(
+				targets.map((target) => [...(target.variants ?? [])]),
+			);
+			const existing = families.find((family) => family.key === rowKey);
+			if (existing) {
+				existing.name = name;
+				existing.package = base.package;
+				existing.stored = true;
+				existing.targets = targets;
+				existing.variants = variants;
+				continue;
+			}
+			families.push({
+				exactRoutes: [],
+				key: rowKey,
+				name,
+				package: base.package,
+				routes: [],
+				stored: true,
+				targets,
+				variants,
+			});
+			const head = byRef.get(`${targets[0].providerID}:${targets[0].modelID}`);
+			if (head) sources.set(rowKey, head);
+		}
 	}
 
 	applyAssumedWindows(db, families);
@@ -1744,7 +1879,11 @@ function declaredModels(catalog: Catalog) {
 			},
 			modelID: family.key,
 			name: `Balancer · ${family.name}`,
-			package: family.package,
+			// Every virtual model is constructed by the local dispatch package.
+			// `family.package` remains the row's display/migration value; it is no
+			// longer the package a request is encoded with, because each target
+			// carries its own.
+			package: DISPATCH_PACKAGE,
 			providerID: BALANCER_PROVIDER_ID,
 			settings: {
 				...(source?.settings ?? {}),

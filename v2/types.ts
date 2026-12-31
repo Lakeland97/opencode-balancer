@@ -29,8 +29,13 @@ export type Listed = { accounts: Account[] };
 export type Reply = { ok: boolean; message: string };
 export type ContextState = { value: string };
 export type BufferState = { enforce: string; value: string };
-/** The context mode (`compact`, `rolling` or `trim`) and the rolling keep as typed. */
-export type ContextModeState = { keep: string; mode: string };
+/** The context mode (`compact`, `rolling` or `trim`), keep, and mid-turn switches. */
+export type ContextModeState = {
+	activeTurnTrim: boolean;
+	keep: string;
+	mode: string;
+	toolResultCollapse: boolean;
+};
 /** The global unknown-window mode (`auto`, `largest`, `smallest` or `manual`) and custom size as typed. */
 export type UnknownWindowState = { mode: string; value: string };
 export type RebalanceState = {
@@ -89,6 +94,8 @@ export type InUseEntry = {
 	 */
 	modelID: string;
 	providerID: string;
+	/** The session whose request served this row, when the note knows it. */
+	sessionID?: string;
 	/** The thinking level the request asked for, empty when it asked for none. */
 	variant: string;
 	/**

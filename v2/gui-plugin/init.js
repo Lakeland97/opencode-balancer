@@ -95,6 +95,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
 	const state = {
 		accounts: [],
+		activeTurnTrim: false,
 		adding: "",
 		addModels: [],
 		addProvider: "",
@@ -125,6 +126,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		rebalance: "",
 		rebalanceAuto: true,
 		rebalanceNextAt: 0,
+		toolResultCollapse: false,
 		unknownWindowMode: "auto",
 		unknownWindowSize: "",
 		visibleAt: 0,
@@ -317,7 +319,14 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (model?.providerId !== "balancer") return undefined;
 		const row = state.chains.find((chain) => chain.key === model.modelId);
 		if (!row) return undefined;
-		const serving = state.inUse.find((entry) => entry.familyKey === row.key);
+		const rowEntries = state.inUse.filter(
+			(entry) => entry.familyKey === row.key,
+		);
+		const sessionId = props?.sessionId;
+		const serving =
+			(sessionId
+				? rowEntries.find((entry) => entry.sessionID === sessionId)
+				: undefined) ?? rowEntries[0];
 		const target = serving
 			? matchingTarget(row.targets, serving.providerID, serving.modelID)
 			: undefined;
@@ -388,6 +397,8 @@ module.exports = plugin.defineWindow((ctx) => {
 			state.contextMode =
 				mode.mode === "rolling" || mode.mode === "trim" ? mode.mode : "compact";
 			state.contextKeep = mode.keep || "";
+			state.activeTurnTrim = Boolean(mode.activeTurnTrim);
+			state.toolResultCollapse = Boolean(mode.toolResultCollapse);
 			state.unknownWindowMode = normalizeUnknownWindowMode(unknownState?.mode);
 			state.unknownWindowSize = unknownState?.value || "";
 			state.rebalance = rebalance?.value || "";
@@ -511,14 +522,15 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (!focused) commitUnknownSize();
 	});
 
-	async function chooseProvider(providerID, wire) {
+	async function chooseProvider(providerID) {
 		state.addProvider = providerID;
 		state.addModels = [];
 		fire();
 		if (!providerID) return;
 		try {
-			const input = wire ? { package: wire, providerID } : { providerID };
-			const reply = await call("chainModels", input);
+			// No package is sent: the list is the provider's routable models,
+			// whatever protocol each one speaks.
+			const reply = await call("chainModels", { providerID });
 			state.addModels = sortByName(reply.models || []);
 			fire();
 		} catch (error) {
@@ -527,14 +539,13 @@ module.exports = plugin.defineWindow((ctx) => {
 		}
 	}
 
-	async function chooseCreateProvider(providerID, wire) {
+	async function chooseCreateProvider(providerID) {
 		state.createProvider = providerID;
 		state.createModels = [];
 		fire();
 		if (!providerID) return;
 		try {
-			const input = wire ? { package: wire, providerID } : { providerID };
-			const reply = await call("chainModels", input);
+			const reply = await call("chainModels", { providerID });
 			state.createModels = sortByName(reply.models || []);
 			fire();
 		} catch (error) {
@@ -866,13 +877,16 @@ module.exports = plugin.defineWindow((ctx) => {
 						onPress: () => toggleNote(providerKey),
 						role: "button",
 						shrink: true,
+						w: open ? "full" : undefined,
 					},
 					[
 						ui.text(`${open ? "▾" : "▸"} ${note}`, {
 							color: "text-weak",
 							key: "note-text",
+							minW: 0,
 							size: 12,
 							truncate: !open,
+							w: open ? "full" : undefined,
 							wrap: open,
 						}),
 						open
@@ -882,6 +896,7 @@ module.exports = plugin.defineWindow((ctx) => {
 										color: "text-weaker",
 										key: "attempt",
 										size: 11,
+										wrap: true,
 									},
 								)
 							: null,
@@ -1163,7 +1178,7 @@ module.exports = plugin.defineWindow((ctx) => {
 					key: `add-provider-${chain.key}`,
 					minW: 120,
 					onChange: (event) => {
-						void chooseProvider(event.value || "", chain.package);
+						void chooseProvider(event.value || "");
 					},
 					options: providerOptions,
 					shrink: true,
@@ -1659,6 +1674,54 @@ module.exports = plugin.defineWindow((ctx) => {
 				modeRow,
 			),
 		);
+		children.push(
+			ui.row(
+				{
+					align: "center",
+					gap: 6,
+					key: "active-turn-trim-row",
+					w: "full",
+					wrap: true,
+				},
+				[
+					ui.checkbox({
+						checked: state.activeTurnTrim,
+						help: "let rolling and trim prune inside a tool or assistant turn instead of waiting for the next user prompt. With collapse tool results on, removed payloads are also saved to temp files and left as compact stubs; compact mode is unchanged.",
+						key: "active-turn-trim",
+						onChange: (event) => {
+							const enabled = event.checked === true;
+							void run(() => call("setActiveTurnTrim", { enabled }));
+						},
+						text: t("activeTurnTrim"),
+					}),
+				],
+			),
+		);
+		if (state.activeTurnTrim) {
+			children.push(
+				ui.row(
+					{
+						align: "center",
+						gap: 6,
+						key: "tool-result-collapse-row",
+						w: "full",
+						wrap: true,
+					},
+					[
+						ui.checkbox({
+							checked: state.toolResultCollapse,
+							help: "save each removed tool-result payload to a recoverable temp file and leave a compact stub naming its path in the request; needs active-turn trim",
+							key: "tool-result-collapse",
+							onChange: (event) => {
+								const enabled = event.checked === true;
+								void run(() => call("setToolResultCollapse", { enabled }));
+							},
+							text: t("toolResultCollapse"),
+						}),
+					],
+				),
+			);
+		}
 
 		const unknownRow = [
 			ui.text(t("unknownWindowMode"), {

@@ -7,16 +7,19 @@ import {
 	parseContextKeep,
 	parseLimit,
 	parseUnknownWindow,
+	readActiveTurnTrim,
 	readBuffer,
 	readContextKeep,
 	readUnknownWindowTokens,
 	type SizeOrShare,
+	setActiveTurnTrim,
 	setBuffer,
 	setBufferEnforcement,
 	setContextKeep,
 	setContextMode,
 	setLimit,
 	setModelLimit,
+	setToolResultCollapse,
 	setUnknownWindowMode,
 	setUnknownWindowSize,
 	type UnknownWindowMode,
@@ -280,6 +283,51 @@ export function writeContextKeep(db: Database, value: string): WriteResult {
 	recordLog("config", `the rolling keep is ${where}`);
 	return {
 		message: `The rolling keep is ${where}.`,
+		ok: true,
+	};
+}
+
+/**
+ * Whether rolling/trim may prune inside an active tool/assistant turn instead
+ * of waiting for the next genuine user prompt. Turning it off also turns the
+ * dependent tool-result collapse off, so the child can never outlive its parent.
+ */
+export function writeActiveTurnTrim(
+	db: Database,
+	enabled: boolean,
+): WriteResult {
+	setActiveTurnTrim(db, enabled);
+	if (!enabled) {
+		setToolResultCollapse(db, false);
+		recordLog(
+			"config",
+			"active-turn trimming off; tool-result collapse off (needs active-turn trim)",
+		);
+		return { message: "Active-turn trimming is off.", ok: true };
+	}
+	recordLog("config", "active-turn trimming on");
+	return { message: "Active-turn trimming is on.", ok: true };
+}
+
+/**
+ * Whether removed tool-result payloads are saved to temp files before being
+ * replaced with a stub. Needs active-turn trimming on first.
+ */
+export function writeToolResultCollapse(
+	db: Database,
+	enabled: boolean,
+): WriteResult {
+	if (enabled && !readActiveTurnTrim(db)) {
+		return {
+			message:
+				"Tool-result collapse needs active-turn trim: turn that on first.",
+			ok: false,
+		};
+	}
+	setToolResultCollapse(db, enabled);
+	recordLog("config", `tool-result collapse ${enabled ? "on" : "off"}`);
+	return {
+		message: `Tool-result collapse is ${enabled ? "on" : "off"}.`,
 		ok: true,
 	};
 }

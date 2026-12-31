@@ -314,6 +314,19 @@ describe("GUI plugin helper copies", () => {
 				variant: "",
 				working: true,
 			},
+			{
+				agent: "plan",
+				alias: "b",
+				applied: "",
+				at: now - 10_000,
+				familyKey: "m1",
+				label: "M1",
+				modelID: "m1",
+				providerID: "p2",
+				sessionID: "session-b",
+				variant: "",
+				working: false,
+			},
 		];
 
 		const details: Parameters<typeof coreFormat.credentialDetail>[0][] = [
@@ -379,6 +392,14 @@ describe("GUI plugin helper copies", () => {
 				alias: "b",
 				now,
 				providerID: "p1",
+				resets: "resets",
+				serving,
+			},
+			{
+				account: account({ providerID: "p2" }),
+				alias: "b",
+				now,
+				providerID: "p2",
 				resets: "resets",
 				serving,
 			},
@@ -683,6 +704,9 @@ test("GUI and TUI render the message banner and address targets by provider and 
 	expect(contextBlock).toContain(
 		"matchingTarget(row.targets, serving.providerID, serving.modelID)",
 	);
+	expect(contextBlock).toMatch(
+		/entry\.sessionID === sessionId|entry\.sessionID === sessionID/,
+	);
 	expect(contextBlock).not.toMatch(
 		/\.find\(\(entry\)\s*=>\s*entry\.providerID === serving\.providerID\)/,
 	);
@@ -723,6 +747,7 @@ test("GUI and TUI render the message banner and address targets by provider and 
 	expect(servedBlock).toMatch(
 		/matchingTarget\(\s*row\?\.targets \?\? \[\],\s*entry\.providerID,\s*entry\.modelID,?\s*\)/,
 	);
+	expect(servedBlock).toContain("entry.sessionID === props.panel.sessionID");
 	expect(servedBlock).not.toContain(
 		"entryTarget.providerID === entry.providerID",
 	);
@@ -749,6 +774,80 @@ test("GUI and TUI render the message banner and address targets by provider and 
 	for (const source of [coreCopySource, guiCopySource]) {
 		expect(source).not.toContain("everyProviderUsed");
 	}
+});
+
+test("GUI and TUI expose the two dependent switches", () => {
+	for (const key of [
+		"activeTurnTrim",
+		"toolResultCollapse",
+		"on",
+		"off",
+	] as const) {
+		expect(typeof coreCopy[key]).toBe("string");
+		expect(pluginCopy.copy[key]).toBe(coreCopy[key]);
+	}
+	const gui = readFileSync(
+		new URL("../gui-plugin/init.js", import.meta.url),
+		"utf8",
+	);
+	expect(gui).toContain('call("setActiveTurnTrim"');
+	expect(gui).toContain('call("setToolResultCollapse"');
+	expect(gui).toMatch(/state\.activeTurnTrim\s*=/);
+	expect(gui).toMatch(/state\.toolResultCollapse\s*=/);
+	expect(gui).toContain("mode.activeTurnTrim");
+	expect(gui).toContain("mode.toolResultCollapse");
+	expect(gui).toContain('key: "active-turn-trim"');
+	const switchAt = gui.indexOf("if (state.activeTurnTrim)");
+	expect(switchAt).toBeGreaterThan(-1);
+	const collapseAt = gui.indexOf('key: "tool-result-collapse"');
+	expect(collapseAt).toBeGreaterThan(switchAt);
+	expect(gui.slice(switchAt, collapseAt)).toContain("ui.checkbox");
+	const modeAt = gui.indexOf('key: "context-mode-row"');
+	const activeRowAt = gui.indexOf('key: "active-turn-trim-row"');
+	const collapseRowAt = gui.indexOf('key: "tool-result-collapse-row"');
+	const unknownRowAt = gui.indexOf("const unknownRow", collapseRowAt);
+	expect(modeAt).toBeGreaterThan(-1);
+	expect(activeRowAt).toBeGreaterThan(modeAt);
+	expect(collapseRowAt).toBeGreaterThan(activeRowAt);
+	expect(unknownRowAt).toBeGreaterThan(collapseRowAt);
+	const modeBlock = gui.slice(modeAt, activeRowAt);
+	expect(modeBlock).not.toContain('key: "active-turn-trim"');
+	expect(modeBlock).not.toContain('key: "tool-result-collapse"');
+	expect(gui.slice(activeRowAt, collapseRowAt)).toMatch(
+		/\[\s*ui\.checkbox\(\{[\s\S]{0,800}?key: "active-turn-trim"/,
+	);
+	expect(gui.slice(collapseRowAt, unknownRowAt)).toMatch(
+		/\[\s*ui\.checkbox\(\{[\s\S]{0,800}?key: "tool-result-collapse"/,
+	);
+
+	const tui = readFileSync(
+		new URL("../tui/panel.tsx", import.meta.url),
+		"utf8",
+	);
+	expect(tui).toContain("client.setActiveTurnTrim");
+	expect(tui).toContain("client.setToolResultCollapse");
+	expect(tui).toContain('id: "active-turn-trim"');
+	expect(tui).toContain('id: "tool-result-collapse"');
+	expect(tui).toMatch(
+		/<Show when=\{contextMode\(\)\.activeTurnTrim\}>[\s\S]{0,400}?itemID\("tool-result-collapse"\)/,
+	);
+	expect(tui).toMatch(/active-turn-trim[\s\S]{0,400}?copy\.activeTurnTrim/);
+});
+
+test("GUI expanded provider note wraps at full width", () => {
+	const gui = readFileSync(
+		new URL("../gui-plugin/init.js", import.meta.url),
+		"utf8",
+	);
+	const noteAt = gui.indexOf('key: "note",');
+	const textAt = gui.indexOf('key: "note-text"', noteAt);
+	expect(noteAt).toBeGreaterThan(-1);
+	expect(textAt).toBeGreaterThan(noteAt);
+	expect(gui.slice(noteAt, textAt)).toContain('w: open ? "full" : undefined');
+	const textBlock = gui.slice(textAt, textAt + 300);
+	expect(textBlock).toContain("minW: 0");
+	expect(textBlock).toContain('w: open ? "full" : undefined');
+	expect(textBlock).toContain("wrap: open");
 });
 
 test("docs describe repeatable provider targets and per-target limits", () => {
@@ -824,4 +923,16 @@ test("docs describe repeatable provider targets and per-target limits", () => {
 	expect(parityDoc).toContain("full resolved model ID");
 	expect(parityDoc).not.toContain("everyProviderUsed");
 	expect(parityDoc).not.toContain("only providers not already used");
+});
+
+describe("provider-agnostic UI", () => {
+	test("chain model requests do not pass a wire package", () => {
+		const init = readFileSync(
+			new URL("../gui-plugin/init.js", import.meta.url),
+			"utf8",
+		);
+		expect(init).toContain('call("chainModels", { providerID })');
+		expect(init).not.toContain("chain.package");
+		expect(init).not.toContain("package: wire");
+	});
 });

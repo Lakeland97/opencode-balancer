@@ -1,6 +1,17 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { saveAccount } from "../core/accounts";
 import { saveChain } from "../core/chains";
@@ -42,6 +53,10 @@ import {
 	weighTargets,
 } from "../server/rolling";
 import { noteSessionRow, sessionRows } from "../server/route-memory";
+import {
+	createToolArtifactStore,
+	type ToolArtifactStore,
+} from "../server/tool-artifacts";
 
 /** A string that measures exactly `tokens` under the host's four-chars rule. */
 function big(tokens: number) {
@@ -909,6 +924,7 @@ function hookFor(
 	sessionContext?: (
 		sessionID: string,
 	) => Promise<readonly ActiveContextMessage[] | undefined>,
+	options?: { artifacts?: ToolArtifactStore },
 ) {
 	const logs: string[] = [];
 	const hook = createRollingHook({
@@ -916,9 +932,32 @@ function hookFor(
 		recordLog: (kind, text) => logs.push(`${kind}: ${text}`),
 		resolve: () => targets,
 		...(sessionContext ? { sessionContext } : {}),
+		...(options?.artifacts ? { artifacts: options.artifacts } : {}),
 	});
 	return { hook, logs };
 }
+
+const artifactRoots: string[] = [];
+
+function tempArtifactRoot() {
+	const root = mkdtempSync(join(tmpdir(), "balancer-rolling-collapse-"));
+	artifactRoots.push(root);
+	return root;
+}
+
+function fileCount(dir: string): number {
+	return readdirSync(dir, { withFileTypes: true }).reduce(
+		(count, entry) =>
+			count + (entry.isDirectory() ? fileCount(join(dir, entry.name)) : 1),
+		0,
+	);
+}
+
+afterEach(() => {
+	for (const root of artifactRoots.splice(0)) {
+		rmSync(root, { force: true, recursive: true });
+	}
+});
 
 type FixtureMessage = { content?: unknown; id?: string; role?: string };
 
@@ -2141,6 +2180,997 @@ describe("rolling and trim request timing", () => {
 		expect(await hook(next)).toBe(true);
 		expect(next.messages.map((entry) => entry.id)).toEqual(["u3"]);
 		expect(logs).toHaveLength(1);
+	});
+});
+
+describe("active-turn pruning with the mid-turn switch on", () => {
+	test("active-turn trim off keeps deferring a tool continuation", async () => {
+		const db = rollingDb();
+		const { hook, logs } = hookFor(db);
+		const sessionID = "ses_active_trim_off";
+		const messages = [
+			sized("user", 100, "u1"),
+			sized("assistant", 100, "a1"),
+			sized("user", 100, "u2"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 100),
+		];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages, sessionID);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(logs).toEqual([]);
+		const sessionDir = join(
+			tmpdir(),
+			"opencode-balancer",
+			"tool-results",
+			createHash("sha256").update(sessionID).digest("hex").slice(0, 32),
+		);
+		expect(existsSync(sessionDir)).toBe(false);
+	});
+
+	test("a tool continuation over the threshold drops older whole turns", async () => {
+		const db = rollingDb();
+		contextStore.setActiveTurnTrim(db, true);
+		const { hook, logs } = hookFor(db);
+		const older = [sized("user", 80, "u1"), sized("assistant", 80, "a1")];
+		const prompt = sized("user", 20, "u3");
+		const base = [...older, prompt];
+		const first = contextEvent(base);
+		expect(await hook(first)).toBe(false);
+		expect(first.messages).toEqual(base);
+		expect(logs).toEqual([]);
+
+		const call = agenticCall("c1", "t1");
+		const result = agenticResult("r1", "t1", 80);
+		const messages = [...base, call, result];
+		const event = contextEvent(messages);
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u3", "c1", "r1"]);
+		expect(event.messages[1]).toBe(call);
+		expect(event.messages[2]).toBe(result);
+		const callParts = event.messages[1]?.content as {
+			id?: string;
+			type?: string;
+		}[];
+		const resultParts = event.messages[2]?.content as {
+			id?: string;
+			type?: string;
+		}[];
+		expect(callParts[0]?.type).toBe("tool-call");
+		expect(callParts[0]?.id).toBe("t1");
+		expect(resultParts[0]?.type).toBe("tool-result");
+		expect(resultParts[0]?.id).toBe("t1");
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("active turn reached 262 of 200");
+		expect(logs[0]).toContain("dropped 2 older messages");
+		expect(logs[0]).toContain("collapsed 0");
+		expect(logs[0]).toContain("keeping 102");
+
+		const next = contextEvent([...messages, sized("assistant", 10, "a4")]);
+		expect(await hook(next)).toBe(true);
+		expect(next.messages.map((entry) => entry.id)).toEqual([
+			"u3",
+			"c1",
+			"r1",
+			"a4",
+		]);
+		expect(logs).toHaveLength(1);
+	});
+
+	test("an assistant continuation over the threshold drops older whole turns", async () => {
+		const db = trimDb("0.5");
+		contextStore.setActiveTurnTrim(db, true);
+		const { hook, logs } = hookFor(db);
+		const older = [sized("user", 150, "u1"), sized("assistant", 150, "a1")];
+		const prompt = sized("user", 100, "u2");
+		const base = [...older, prompt];
+		const first = contextEvent(base);
+		expect(await hook(first)).toBe(false);
+		expect(logs).toEqual([]);
+
+		const assistant = sized("assistant", 150, "a2");
+		const messages = [...base, assistant];
+		const event = contextEvent(messages);
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "a2"]);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("active turn reached 550 of 500");
+		expect(logs[0]).toContain("trim dropped 2 older messages");
+		expect(logs[0]).toContain("collapsed 0");
+		expect(logs[0]).toContain("keeping 250");
+	});
+
+	test("an active turn over the hard window is left whole without collapse", async () => {
+		const db = rollingDb("0.2", "0.1");
+		contextStore.setActiveTurnTrim(db, true);
+		const narrow: SessionTarget = { ...TARGET, context: 250 };
+		const { hook, logs } = hookFor(db, [narrow]);
+		const call = agenticCall("c1", "t1");
+		const result = agenticResult("r1", "t1", 260);
+		const messages = [
+			sized("user", 80, "u1"),
+			sized("assistant", 80, "a1"),
+			sized("user", 40, "u2"),
+			call,
+			result,
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2", "c1", "r1"]);
+		expect(event.messages[1]).toBe(call);
+		expect(event.messages[2]).toBe(result);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("active turn");
+		expect(logs[0]).toContain("cannot fit");
+
+		const next = contextEvent([...messages, sized("assistant", 10, "a4")]);
+		expect(await hook(next)).toBe(true);
+		expect(next.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"c1",
+			"r1",
+			"a4",
+		]);
+		expect(logs).toHaveLength(1);
+
+		const noOlderDb = rollingDb("0.2", "0.1");
+		contextStore.setActiveTurnTrim(noOlderDb, true);
+		const noOlder = hookFor(noOlderDb, [narrow]);
+		const noOlderMessages = [
+			sized("user", 40, "u2"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 260),
+		];
+		const noOlderSnapshot = structuredClone(noOlderMessages);
+		const noOlderEvent = contextEvent(noOlderMessages, "s2");
+		expect(await noOlder.hook(noOlderEvent)).toBe(false);
+		expect(noOlderEvent.messages).toEqual(noOlderSnapshot);
+		expect(noOlder.logs).toHaveLength(1);
+		expect(noOlder.logs[0]).toContain("active turn");
+		expect(noOlder.logs[0]).toContain("cannot fit");
+	});
+
+	test("a synthetic user-role notice does not split the active turn", async () => {
+		const db = rollingDb("0.5", "0.2");
+		contextStore.setActiveTurnTrim(db, true);
+		const active = [hostUser("u2", big(100)), hostSynthetic("n1", "continue")];
+		const { hook, logs } = hookFor(db, [TARGET], async () => active as never);
+		const messages = [
+			sized("user", 100, "u1"),
+			sized("assistant", 100, "a1"),
+			sized("user", 100, "u2"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 100),
+			sized("user", 10, "n1"),
+			agenticCall("c2", "t2"),
+			agenticResult("r2", "t2", 150),
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"c1",
+			"r1",
+			"n1",
+			"c2",
+			"r2",
+		]);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("dropped 2 older messages");
+
+		const next = contextEvent([...messages, sized("assistant", 10, "a4")]);
+		expect(await hook(next)).toBe(true);
+		expect(next.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"c1",
+			"r1",
+			"n1",
+			"c2",
+			"r2",
+			"a4",
+		]);
+		expect(logs).toHaveLength(1);
+	});
+
+	test("hard-window handling runs when measured context is low", async () => {
+		const db = rollingDb("0.2", "0.1");
+		contextStore.setActiveTurnTrim(db, true);
+		const narrow: SessionTarget = { ...TARGET, context: 250 };
+		const active = [
+			hostUser("u2", big(40)),
+			measuredAssistant("a3", { input: 10 }),
+		];
+		const { hook, logs } = hookFor(db, [narrow], async () => active as never);
+		const messages = [
+			sized("user", 40, "u2"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 260),
+			{ content: [], id: "a3", role: "assistant" },
+		];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+		expect(measuredRequestTokens(event, active as never)).toBe(10);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("active turn");
+		expect(logs[0]).toContain("cannot fit");
+	});
+
+	test("a no-change continuation does not freeze the next continuation", async () => {
+		const db = trimDb("0.5");
+		contextStore.setActiveTurnTrim(db, true);
+		const { hook, logs } = hookFor(db);
+		const older = [sized("user", 100, "u1"), sized("assistant", 100, "a1")];
+		const prompt = sized("user", 100, "u2");
+		const a2 = sized("assistant", 20, "a2");
+		const step1Messages = [...older, prompt, a2];
+		const snapshot = structuredClone(step1Messages);
+		const step1 = contextEvent(step1Messages);
+		expect(await hook(step1)).toBe(false);
+		expect(step1.messages).toEqual(snapshot);
+		expect(logs).toEqual([]);
+
+		const call = agenticCall("c1", "t1");
+		const result = agenticResult("r1", "t1", 200);
+		const step2 = contextEvent([...step1Messages, call, result]);
+		expect(await hook(step2)).toBe(true);
+		expect(step2.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+			"c1",
+			"r1",
+		]);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("trim dropped 2 older messages");
+	});
+
+	test("collapse saves the oldest active-turn tool results and keeps call/result pairing", async () => {
+		const db = rollingDb("0.2", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const call1 = agenticCall("c1", "t1");
+		const original1 = agenticResult("r1", "t1", 150);
+		const call2 = agenticCall("c2", "t2");
+		const original2 = agenticResult("r2", "t2", 150);
+		const call1Snapshot = structuredClone(call1);
+		const call2Snapshot = structuredClone(call2);
+		const messages = [
+			sized("user", 40, "u1"),
+			call1,
+			original1,
+			call2,
+			original2,
+		];
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual([
+			"u1",
+			"c1",
+			"r1",
+			"c2",
+			"r2",
+		]);
+		expect(event.messages[1]).toBe(call1);
+		expect(event.messages[3]).toBe(call2);
+		expect(event.messages[1]).toEqual(call1Snapshot);
+		expect(event.messages[3]).toEqual(call2Snapshot);
+
+		for (const [index, callID, messageID, original] of [
+			[2, "t1", "r1", original1],
+			[4, "t2", "r2", original2],
+		] as const) {
+			const collapsed = event.messages[index] as {
+				content: {
+					id: string;
+					name: string;
+					result: { type: string; value: unknown };
+					type: string;
+				}[];
+				id: string;
+				role: string;
+			};
+			expect(collapsed.id).toBe(messageID);
+			expect(collapsed.role).toBe("tool");
+			const part = collapsed.content[0];
+			expect(part?.type).toBe("tool-result");
+			expect(part?.id).toBe(callID);
+			expect(part?.name).toBe("read");
+			expect(part?.result.type).toBe("text");
+			const stub = part?.result.value as string;
+			expect(typeof stub).toBe("string");
+			expect(stub).toContain(root);
+			const path = stub.slice(
+				stub.indexOf("saved this tool result to ") +
+					"saved this tool result to ".length,
+				stub.indexOf(" (call "),
+			);
+			const envelope = JSON.parse(readFileSync(path, "utf8"));
+			expect(envelope.message).toEqual(original);
+		}
+		expect(fileCount(root)).toBe(2);
+		expect(
+			estimateRequestTokens({
+				messages: event.messages,
+				system: event.system,
+				tools: event.tools,
+			}),
+		).toBeLessThanOrEqual(200);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("collapsed 2");
+		expect(logs[0]).toContain("200");
+		expect(logs[0]).not.toContain(root);
+	});
+
+	test("host 2.7 shape: active-turn collapse follows the measured prompt", async () => {
+		for (const mode of ["rolling", "trim"] as const) {
+			const db = mode === "rolling" ? rollingDb("1", "20%") : trimDb("1");
+			contextStore.setActiveTurnTrim(db, true);
+			contextStore.setToolResultCollapse(db, true);
+			const root = tempArtifactRoot();
+			const system = [{ text: big(100), type: "text" }];
+			const tools = {
+				shell: { description: "inspect", input: { type: "object" } },
+			};
+			const messages = [
+				{
+					content: [{ text: big(200), type: "text" }],
+					id: "u1",
+					role: "user",
+				},
+				hostAssistantCall("a1", "call_1", 0),
+				hostToolResult("call_1", 300),
+				hostAssistantCall("a2", "call_2", 0),
+				hostToolResult("call_2", 150),
+			];
+			const active = [
+				hostUser("u1", big(200)),
+				hostAssistant("a2", { input: 900 }),
+			];
+			const event = {
+				...contextEvent(messages, `host27-collapse-${mode}`),
+				system,
+				tools,
+			};
+			const rawBefore = estimateRequestTokens(event);
+			expect(rawBefore).toBeLessThan(1000);
+			expect(measuredRequestTokens(event, active as never)).toBe(1050);
+			const { hook, logs } = hookFor(
+				db,
+				[TARGET],
+				async () => active as never,
+				{
+					artifacts: createToolArtifactStore({ root }),
+				},
+			);
+			const before = estimateRequestTokens(event);
+
+			expect(await hook(event)).toBe(true);
+			expect(event.messages).toHaveLength(5);
+			const first = event.messages[2] as {
+				content: { result: { value: unknown } }[];
+			};
+			const second = event.messages[4] as {
+				content: { result: { value: unknown } }[];
+			};
+			expect(first.content[0]?.result.value).not.toBe(big(300));
+			expect(typeof first.content[0]?.result.value).toBe("string");
+			expect(first.content[0]?.result.value).toContain(root);
+			expect(second.content[0]?.result.value).toBe(big(150));
+			const rawAfter = estimateRequestTokens(event);
+			expect(rawAfter * 1050).toBeLessThanOrEqual(1000 * before);
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toContain("active turn reached 1050 of 1000");
+			expect(logs[0]).toContain("collapsed 1");
+		}
+	});
+
+	test("host 2.7 shape: active-turn collapse scales its target to the measured prompt", async () => {
+		for (const mode of ["rolling", "trim"] as const) {
+			const db = mode === "rolling" ? rollingDb("1", "20%") : trimDb("1");
+			contextStore.setActiveTurnTrim(db, true);
+			contextStore.setToolResultCollapse(db, true);
+			const root = tempArtifactRoot();
+			const system = [{ text: big(100), type: "text" }];
+			const tools = {
+				shell: { description: "inspect", input: { type: "object" } },
+			};
+			const messages = [
+				{
+					content: [{ text: big(200), type: "text" }],
+					id: "u1",
+					role: "user",
+				},
+				hostAssistantCall("a1", "call_1", 0),
+				hostToolResult("call_1", 500),
+				hostAssistantCall("a2", "call_2", 0),
+				hostToolResult("call_2", 500),
+			];
+			const active = [
+				hostUser("u1", big(200)),
+				hostAssistant("a2", { input: 1490 }),
+			];
+			const event = {
+				...contextEvent(messages, `host27-scale-${mode}`),
+				system,
+				tools,
+			};
+			const rawBefore = estimateRequestTokens(event);
+			expect(measuredRequestTokens(event, active as never)).toBe(1990);
+			const { hook, logs } = hookFor(
+				db,
+				[TARGET],
+				async () => active as never,
+				{
+					artifacts: createToolArtifactStore({ root }),
+				},
+			);
+
+			expect(await hook(event)).toBe(true);
+			const first = event.messages[2] as {
+				content: { result: { value: unknown } }[];
+			};
+			const second = event.messages[4] as {
+				content: { result: { value: unknown } }[];
+			};
+			expect(typeof first.content[0]?.result.value).toBe("string");
+			expect(first.content[0]?.result.value).toContain(root);
+			expect(typeof second.content[0]?.result.value).toBe("string");
+			expect(second.content[0]?.result.value).toContain(root);
+			const rawAfter = estimateRequestTokens(event);
+			expect(rawAfter * 1990).toBeLessThanOrEqual(1000 * rawBefore);
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toContain("collapsed 2");
+		}
+	});
+
+	test("host 2.7 shape: replay top-up follows the measured prompt", async () => {
+		for (const mode of ["rolling", "trim"] as const) {
+			const db = mode === "rolling" ? rollingDb("1", "20%") : trimDb("1");
+			contextStore.setActiveTurnTrim(db, true);
+			contextStore.setToolResultCollapse(db, true);
+			const root = tempArtifactRoot();
+			const system = [{ text: big(100), type: "text" }];
+			const tools = {
+				shell: { description: "inspect", input: { type: "object" } },
+			};
+			const sessionID = `host27-replay-${mode}`;
+			const active: unknown[] = [];
+			const { hook, logs } = hookFor(
+				db,
+				[TARGET],
+				async () => active as never,
+				{ artifacts: createToolArtifactStore({ root }) },
+			);
+			const u1 = {
+				content: [{ text: big(200), type: "text" }],
+				id: "u1",
+				role: "user",
+			};
+			const a1 = hostAssistantCall("a1", "call_1", 0);
+			const r1 = hostToolResult("call_1", 500);
+			active.push(
+				hostUser("u1", big(200)),
+				hostAssistant("a1", { input: 800 }),
+			);
+			const firstEvent = {
+				...contextEvent([u1, a1, r1], sessionID),
+				system,
+				tools,
+			};
+			expect(measuredRequestTokens(firstEvent, active as never)).toBe(1300);
+			expect(await hook(firstEvent)).toBe(true);
+			const firstStub = (
+				firstEvent.messages[2] as {
+					content: { result: { value: unknown } }[];
+				}
+			).content[0]?.result.value;
+			expect(typeof firstStub).toBe("string");
+			expect(firstStub).toContain(root);
+
+			const a2 = hostAssistantCall("a2", "call_2", 0);
+			const r2 = hostToolResult("call_2", 500);
+			active.splice(
+				0,
+				active.length,
+				hostUser("u1", big(200)),
+				hostAssistant("a2", { input: 900 }),
+			);
+			const secondEvent = {
+				...contextEvent([u1, a1, r1, a2, r2], sessionID),
+				system,
+				tools,
+			};
+			expect(measuredRequestTokens(secondEvent, active as never)).toBe(1400);
+			expect(await hook(secondEvent)).toBe(true);
+			expect(
+				(
+					secondEvent.messages[2] as {
+						content: { result: { value: unknown } }[];
+					}
+				).content[0]?.result.value,
+			).toBe(firstStub);
+			const secondResult = (
+				secondEvent.messages[4] as {
+					content: { result: { value: unknown } }[];
+				}
+			).content[0]?.result.value;
+			expect(typeof secondResult).toBe("string");
+			expect(secondResult).toContain(root);
+			expect(logs).toHaveLength(2);
+			expect(logs[1]).toContain("active turn replay reached");
+			expect(logs[1]).toContain("collapsed 1");
+			expect(fileCount(root)).toBe(2);
+		}
+	});
+
+	test("trim mode cuts a new request when the measured prompt outweighs the raw estimate", async () => {
+		const db = trimDb("1");
+		const active = [
+			{ ...hostAssistant("a1", { input: 900 }), content: [] },
+			hostUser("u2", big(200)),
+		];
+		const messages = [
+			sized("user", 300, "u1"),
+			{ content: [], id: "a1", role: "assistant" },
+			sized("user", 200, "u2"),
+		];
+		const event = contextEvent(messages);
+		expect(estimateRequestTokens(event)).toBe(500);
+		expect(measuredRequestTokens(event, active as never)).toBe(1100);
+		const { hook, logs } = hookFor(db, [TARGET], async () => active as never);
+
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2"]);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("trim dropped 2 older messages");
+	});
+
+	test("collapse leaves the result intact when the artifact write fails", async () => {
+		const db = rollingDb("0.2", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const parent = tempArtifactRoot();
+		const blocked = join(parent, "blocked-root");
+		writeFileSync(blocked, "occupied");
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root: blocked }),
+		});
+		const messages = [
+			sized("user", 40, "u1"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 180),
+		];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("collapse failed");
+		expect(readFileSync(blocked, "utf8")).toBe("occupied");
+		expect(readdirSync(parent)).toEqual(["blocked-root"]);
+	});
+
+	test("a corrupt existing artifact leaves the result whole without a stub", async () => {
+		const db = rollingDb("0.2", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const store = createToolArtifactStore({ root });
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: store,
+		});
+		const result = agenticResult("r1", "t1", 180);
+		const messages = [sized("user", 40, "u1"), agenticCall("c1", "t1"), result];
+		const keys = rollingServer.replayKeysFor(messages);
+		const key = keys[2];
+		expect(typeof key).toBe("string");
+		const seeded = await store.save({
+			key: key as string,
+			message: result,
+			sessionID: "s1",
+		});
+		if ("error" in seeded) throw new Error(seeded.error);
+		writeFileSync(seeded.path, "{garbage");
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(JSON.stringify(event.messages)).not.toContain(
+			"saved this tool result",
+		);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("existing artifact is unreadable or invalid");
+		expect(readFileSync(seeded.path, "utf8")).toBe("{garbage");
+	});
+
+	test("multi-part and unkeyable tool results are never collapsed or orphaned", async () => {
+		const db = rollingDb("0.2", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const call = agenticCall("c1", "t1");
+		const multipart = {
+			content: [
+				{
+					id: "t1",
+					name: "read",
+					result: { type: "text", value: big(150) },
+					type: "tool-result",
+				},
+				{
+					id: "t2",
+					name: "read",
+					result: { type: "text", value: big(150) },
+					type: "tool-result",
+				},
+			],
+			id: "rm",
+			role: "tool",
+		};
+		const idless = {
+			content: [
+				{
+					id: "t9",
+					name: "read",
+					result: { type: "text", value: big(150) },
+					type: "tool-result",
+				},
+			],
+			role: "tool",
+		};
+		const messages = [sized("user", 40, "u1"), call, multipart, idless];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(event.messages[1]).toBe(call);
+		expect(event.messages[2]).toBe(multipart);
+		expect(event.messages[3]).toBe(idless);
+		const callPart = (event.messages[1]?.content as { id?: string }[])[0];
+		const multipartPart = (event.messages[2]?.content as { id?: string }[])[0];
+		expect(callPart?.id).toBe("t1");
+		expect(multipartPart?.id).toBe("t1");
+		expect(logs).toEqual([]);
+		expect(fileCount(root)).toBe(0);
+	});
+
+	test("collapse on with active-turn trim off is inert", async () => {
+		const db = rollingDb("0.2", "0.05");
+		contextStore.setToolResultCollapse(db, true);
+		expect(contextStore.readActiveTurnTrim(db)).toBe(false);
+		expect(contextStore.readToolResultCollapse(db)).toBe(false);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const messages = [
+			sized("user", 40, "u1"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 180),
+		];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(logs).toEqual([]);
+		expect(fileCount(root)).toBe(0);
+	});
+
+	test("compact mode ignores both switches", async () => {
+		const db = rollingDb("0.2", "0.05");
+		setContextMode(db, "compact");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const messages = [
+			sized("user", 40, "u1"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 180),
+		];
+		const snapshot = structuredClone(messages);
+		const event = contextEvent(messages);
+
+		expect(await hook(event)).toBe(false);
+		expect(event.messages).toEqual(snapshot);
+		expect(logs).toEqual([]);
+		expect(fileCount(root)).toBe(0);
+	});
+
+	test("a retried continuation reuses one artifact and one stub", async () => {
+		const db = rollingDb("0.25", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const messages = [
+			sized("user", 40, "u1"),
+			agenticCall("c1", "t1"),
+			agenticResult("r1", "t1", 250),
+		];
+		const snapshot = structuredClone(messages);
+		const first = contextEvent(messages);
+		expect(await hook(first)).toBe(true);
+		const firstParts = first.messages[2]?.content as {
+			result: { value: unknown };
+		}[];
+		const firstStub = firstParts[0]?.result.value;
+		expect(typeof firstStub).toBe("string");
+		expect(fileCount(root)).toBe(1);
+		expect(logs).toHaveLength(1);
+
+		const retry = contextEvent(structuredClone(messages));
+		expect(await hook(retry)).toBe(true);
+		expect(retry.messages.map((entry) => entry.id)).toEqual(["u1", "c1", "r1"]);
+		const retryParts = retry.messages[2]?.content as {
+			result: { value: unknown };
+		}[];
+		expect(retryParts[0]?.result.value).toBe(firstStub);
+		expect(fileCount(root)).toBe(1);
+		expect(logs).toHaveLength(1);
+		// Stored history was never mutated in place.
+		expect(messages).toEqual(snapshot);
+	});
+
+	test("a later tool result collapses without rewriting an earlier artifact", async () => {
+		const db = rollingDb("0.25", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const call1 = agenticCall("c1", "t1");
+		const result1 = agenticResult("r1", "t1", 250);
+		const first = contextEvent([sized("user", 40, "u1"), call1, result1]);
+		expect(await hook(first)).toBe(true);
+		const firstStub = (
+			first.messages[2]?.content as { result: { value: string } }[]
+		)[0]?.result.value as string;
+		const firstPath = firstStub.slice(
+			firstStub.indexOf("saved this tool result to ") +
+				"saved this tool result to ".length,
+			firstStub.indexOf(" (call "),
+		);
+		const firstMtime = statSync(firstPath).mtimeMs;
+
+		const call2 = agenticCall("c2", "t2");
+		const result2 = agenticResult("r2", "t2", 300);
+		const second = contextEvent([
+			sized("user", 40, "u1"),
+			call1,
+			result1,
+			call2,
+			result2,
+		]);
+		expect(await hook(second)).toBe(true);
+		expect(second.messages.map((entry) => entry.id)).toEqual([
+			"u1",
+			"c1",
+			"r1",
+			"c2",
+			"r2",
+		]);
+		const replayedStub = (
+			second.messages[2]?.content as { result: { value: string } }[]
+		)[0]?.result.value;
+		expect(replayedStub).toBe(firstStub);
+		expect(statSync(firstPath).mtimeMs).toBe(firstMtime);
+		const secondStub = (
+			second.messages[4]?.content as { result: { value: string } }[]
+		)[0]?.result.value as string;
+		expect(secondStub).toContain(root);
+		const secondPath = secondStub.slice(
+			secondStub.indexOf("saved this tool result to ") +
+				"saved this tool result to ".length,
+			secondStub.indexOf(" (call "),
+		);
+		expect(secondPath).not.toBe(firstPath);
+		expect(fileCount(root)).toBe(2);
+		expect(
+			estimateRequestTokens({
+				messages: second.messages,
+				system: second.system,
+				tools: second.tools,
+			}),
+		).toBeLessThanOrEqual(250);
+		expect(logs).toHaveLength(2);
+		expect(logs[1]).toContain("collapsed 1");
+		expect(logs[1]).not.toContain(root);
+	});
+
+	test("a small appended result under target stays whole", async () => {
+		const db = rollingDb("0.25", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const call1 = agenticCall("c1", "t1");
+		const result1 = agenticResult("r1", "t1", 250);
+		const first = contextEvent([sized("user", 40, "u1"), call1, result1]);
+		expect(await hook(first)).toBe(true);
+		const firstStub = (
+			first.messages[2]?.content as { result: { value: string } }[]
+		)[0]?.result.value;
+		expect(logs).toHaveLength(1);
+
+		const call2 = agenticCall("c2", "t2");
+		const small = agenticResult("r2", "t2", 20);
+		const second = contextEvent([
+			sized("user", 40, "u1"),
+			call1,
+			result1,
+			call2,
+			small,
+		]);
+		expect(await hook(second)).toBe(true);
+		expect(second.messages.map((entry) => entry.id)).toEqual([
+			"u1",
+			"c1",
+			"r1",
+			"c2",
+			"r2",
+		]);
+		expect(
+			(second.messages[2]?.content as { result: { value: unknown } }[])[0]
+				?.result.value,
+		).toBe(firstStub);
+		expect(second.messages[4]).toEqual(small);
+		expect(fileCount(root)).toBe(1);
+		expect(logs).toHaveLength(1);
+	});
+
+	test("turning collapse off mid-turn replays saved stubs and stops new ones", async () => {
+		const db = rollingDb("0.25", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const call1 = agenticCall("c1", "t1");
+		const result1 = agenticResult("r1", "t1", 250);
+		const first = contextEvent([sized("user", 40, "u1"), call1, result1]);
+		expect(await hook(first)).toBe(true);
+		const firstStub = (
+			first.messages[2]?.content as { result: { value: string } }[]
+		)[0]?.result.value;
+		expect(fileCount(root)).toBe(1);
+		expect(logs).toHaveLength(1);
+
+		contextStore.setToolResultCollapse(db, false);
+		expect(contextStore.readToolResultCollapse(db)).toBe(false);
+		const call2 = agenticCall("c2", "t2");
+		const huge = agenticResult("r2", "t2", 300);
+		const second = contextEvent([
+			sized("user", 40, "u1"),
+			call1,
+			result1,
+			call2,
+			huge,
+		]);
+		expect(await hook(second)).toBe(true);
+		expect(
+			(second.messages[2]?.content as { result: { value: unknown } }[])[0]
+				?.result.value,
+		).toBe(firstStub);
+		expect(second.messages[4]).toEqual(huge);
+		expect(fileCount(root)).toBe(1);
+		expect(logs).toHaveLength(1);
+	});
+
+	test("a new user turn trims without writing artifacts even with both switches on", async () => {
+		const db = rollingDb("0.25", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const older = [sized("user", 100, "u1"), sized("assistant", 100, "a1")];
+		const messages = [...older, sized("user", 80, "u2")];
+		const event = contextEvent(messages);
+		expect(await hook(event)).toBe(true);
+		expect(event.messages.map((entry) => entry.id)).toEqual(["u2"]);
+		expect(fileCount(root)).toBe(0);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("rolling dropped 2 older messages");
+		expect(logs[0]).not.toContain("collapsed");
+
+		// Same replay keys as the boundary cut with the switches off.
+		const controlDb = rollingDb("0.25", "0.05");
+		const control = hookFor(controlDb, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root: tempArtifactRoot() }),
+		});
+		const controlEvent = contextEvent(messages);
+		expect(await control.hook(controlEvent)).toBe(true);
+		expect(controlEvent.messages.map((entry) => entry.id)).toEqual(
+			event.messages.map((entry) => entry.id),
+		);
+		expect(rollingServer.replayKeysFor(event.messages)).toEqual(
+			rollingServer.replayKeysFor(controlEvent.messages),
+		);
+		expect(control.logs).toHaveLength(1);
+
+		// Its continuation replays the boundary cut and still writes nothing.
+		const continuation = contextEvent([
+			...messages,
+			sized("assistant", 10, "a2"),
+		]);
+		expect(await hook(continuation)).toBe(true);
+		expect(continuation.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"a2",
+		]);
+		expect(fileCount(root)).toBe(0);
+		expect(logs).toHaveLength(1);
+	});
+
+	test("a boundary cut then an appended tool result top-up collapses over threshold", async () => {
+		const db = rollingDb("0.25", "0.05");
+		contextStore.setActiveTurnTrim(db, true);
+		contextStore.setToolResultCollapse(db, true);
+		const root = tempArtifactRoot();
+		const { hook, logs } = hookFor(db, [TARGET], undefined, {
+			artifacts: createToolArtifactStore({ root }),
+		});
+		const older = [sized("user", 100, "u1"), sized("assistant", 100, "a1")];
+		const prompt = sized("user", 80, "u2");
+		const boundary = contextEvent([...older, prompt]);
+		expect(await hook(boundary)).toBe(true);
+		expect(boundary.messages.map((entry) => entry.id)).toEqual(["u2"]);
+		expect(fileCount(root)).toBe(0);
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("rolling dropped 2 older messages");
+
+		const call = agenticCall("c1", "t1");
+		const result = agenticResult("r1", "t1", 300);
+		const continuation = contextEvent([...older, prompt, call, result]);
+		expect(await hook(continuation)).toBe(true);
+		expect(continuation.messages.map((entry) => entry.id)).toEqual([
+			"u2",
+			"c1",
+			"r1",
+		]);
+		const stub = (
+			continuation.messages[2]?.content as { result: { value: string } }[]
+		)[0]?.result.value as string;
+		expect(stub).toContain(root);
+		expect(fileCount(root)).toBe(1);
+		expect(logs).toHaveLength(2);
+		expect(logs[1]).toContain("collapsed 1");
+		expect(logs[1]).not.toContain(root);
+		expect(
+			estimateRequestTokens({
+				messages: continuation.messages,
+				system: continuation.system,
+				tools: continuation.tools,
+			}),
+		).toBeLessThanOrEqual(250);
 	});
 });
 

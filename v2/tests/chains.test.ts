@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 import * as chainStore from "../core/chains";
 import {
@@ -31,6 +32,43 @@ const chain = (familyKey: string, targets: ReturnType<typeof target>[]) => ({
 	label: "DeepSeek V4.1 Flash",
 	package: "@opencode/ai/providers/openai-compatible",
 	targets,
+});
+
+describe("wire identity guard", () => {
+	const sourceOf = (name: string) =>
+		readFileSync(`${import.meta.dir}/../${name}`, "utf8");
+
+	test("production code keeps no wire-family allowlist", () => {
+		const files = [
+			"core/chains.ts",
+			"server/connectors.ts",
+			"server/chain-actions.ts",
+			"server/rpc.ts",
+			"server/routing.ts",
+			"server/compaction.ts",
+		];
+		for (const file of files) {
+			const source = sourceOf(file);
+			for (const banned of [
+				"WIRE_FAMILIES",
+				"sameWire",
+				"wireFamilyOf",
+				"wireGroupTag",
+				"wireLabelTag",
+			]) {
+				expect(source).not.toContain(banned);
+			}
+		}
+	});
+
+	test("the legacy suffix resolver only normalizes stored rows", () => {
+		const connectors = sourceOf("server/connectors.ts");
+		// One definition and one call, inside storedRowKey; grouping and
+		// listing never consult it.
+		expect(connectors.match(/stripLegacyStoredSuffix/g)).toHaveLength(2);
+		expect(connectors).toContain("function storedRowKey");
+		expect(connectors).toContain("chain.legacyKey");
+	});
 });
 
 describe("chain store", () => {
@@ -258,7 +296,7 @@ describe("chain store", () => {
 				)
 				.all()
 				.map((row) => row.version),
-		).toEqual([1, 2]);
+		).toEqual([1, 2, 3]);
 
 		const pk = db
 			.query<{ name: string; pk: number }, []>(
@@ -271,7 +309,7 @@ describe("chain store", () => {
 		expect(pk).toEqual(["family_key", "provider_id", "model_id"]);
 	});
 
-	test("migrate is a no-op after version 2", () => {
+	test("migrate is a no-op after version 3", () => {
 		const db = freshDb();
 		saveChain(db, chain("row", [target("p1", "m1")]));
 
@@ -287,7 +325,7 @@ describe("chain store", () => {
 				)
 				.all()
 				.map((row) => row.version),
-		).toEqual([1, 2]);
+		).toEqual([1, 2, 3]);
 
 		const legacy = legacyDb();
 		migrate(legacy);
@@ -305,7 +343,66 @@ describe("chain store", () => {
 					"SELECT COUNT(*) AS count FROM schema_migrations",
 				)
 				.get()?.count,
-		).toBe(2);
+		).toBe(3);
+	});
+
+	test("v3 migration adds package to legacy targets", () => {
+		const db = legacyDb();
+
+		migrate(db);
+
+		expect(
+			getStoredChain(db, "row")?.targets.map((entry) => entry.package),
+		).toEqual([
+			"@opencode/ai/providers/openai-compatible",
+			"@opencode/ai/providers/openai-compatible",
+		]);
+	});
+
+	test("v3 migration marks only pre-existing suffix keys", () => {
+		const db = v2DbWithChain("foo-anthropic", "Foo");
+
+		migrate(db);
+
+		expect(getStoredChain(db, "foo-anthropic")?.legacyKey).toBe(true);
+
+		saveChain(db, {
+			...chain("new-anthropic", [target("p1")]),
+			label: "New",
+		});
+		expect(getStoredChain(db, "new-anthropic")?.legacyKey).toBe(false);
+	});
+
+	test("saves and reads per-target packages in stored order", () => {
+		const db = freshDb();
+		const packageA = "@opencode/ai/providers/openai-compatible";
+		const packageB = "@opencode/ai/providers/anthropic-compatible";
+
+		saveChain(db, {
+			...chain("row", []),
+			targets: [
+				{ ...target("p1", "m1"), package: packageA },
+				{ ...target("p2", "m2"), package: packageB },
+			],
+		});
+
+		expect(
+			getStoredChain(db, "row")?.targets.map((entry) => entry.package),
+		).toEqual([packageA, packageB]);
+		expect(
+			listStoredChains(db)[0]?.targets.map((entry) => entry.package),
+		).toEqual([packageA, packageB]);
+
+		saveChain(db, {
+			...chain("row", []),
+			targets: [
+				{ ...target("p3", "m3"), package: packageB },
+				{ ...target("p4", "m4") },
+			],
+		});
+		expect(
+			getStoredChain(db, "row")?.targets.map((entry) => entry.package),
+		).toEqual([packageB, undefined]);
 	});
 
 	test("migrate skips malformed legacy target rows without aborting", () => {
@@ -351,9 +448,45 @@ describe("chain store", () => {
 				)
 				.all()
 				.map((row) => row.version),
-		).toEqual([1, 2]);
+		).toEqual([1, 2, 3]);
 	});
 });
+
+function v2DbWithChain(familyKey: string, label: string) {
+	const db = new Database(":memory:");
+	db.exec(`
+        CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );
+        INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1);
+        INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1);
+        CREATE TABLE model_chains (
+            family_key TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            package TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE model_chain_targets (
+            family_key TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            PRIMARY KEY (family_key, provider_id, model_id)
+        );
+    `);
+	db.query<unknown, [string, string, string]>(
+		`INSERT INTO model_chains (family_key, label, package, updated_at)
+         VALUES (?, ?, ?, 1)`,
+	).run(familyKey, label, "@opencode/ai/providers/openai-compatible");
+	db.query<unknown, [string]>(
+		`INSERT INTO model_chain_targets
+             (family_key, position, provider_id, model_id, base_url)
+         VALUES (?, 0, 'p1', 'm1', 'https://p1.invalid/v1')`,
+	).run(familyKey);
+	return db;
+}
 
 function legacyDb() {
 	const db = new Database(":memory:");

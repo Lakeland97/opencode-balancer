@@ -10,6 +10,7 @@ import {
 	registerBalancerProvider,
 	syncDeclarations,
 } from "./server/connectors";
+import { registerDispatch } from "./server/dispatch";
 import { registerHooks } from "./server/hooks";
 import { syncAccounts } from "./server/import-credentials";
 import { recordLog } from "./server/log";
@@ -59,6 +60,9 @@ export default Plugin.define({
 		// belongs to the model, so fold anything left behind onto it.
 		migrateLimits(db);
 
+		// The host loads the dispatch provider as a package and calls into this
+		// runtime, so it must be installed before any hook can mint a token.
+		const dispatch = await registerDispatch({ ctx, db });
 		await registerHooks({ ctx, db });
 		const rpc = await registerBalancerRpc({ ctx, db });
 		await registerBalancerProvider({ ctx, db });
@@ -147,5 +151,9 @@ export default Plugin.define({
 				name: "balancer_command",
 			});
 		});
+
+		return async () => {
+			await dispatch.dispose();
+		};
 	},
 });

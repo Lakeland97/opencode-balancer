@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, test } from "bun:test";
 
 import { migrate } from "../core/schema";
 import {
+	forgetAllServed,
+	forgetServed,
 	noteAnswered,
 	noteIdle,
 	noteServed,
@@ -11,6 +13,7 @@ import {
 	resetRouteMemory,
 	servedEntries,
 	servedFor,
+	servedForSession,
 	sessionRows,
 	sessionTokens,
 } from "../server/route-memory";
@@ -254,6 +257,232 @@ describe("a row nothing answered", () => {
 		expect(storedAt(db)).toBe(at);
 		// A note never marked working stays unmarked: idling it writes nothing.
 		expect(servedFor(db, KEY, at + 2)?.working).toBeUndefined();
+	});
+});
+
+describe("session-scoped served notes", () => {
+	test("two sessions on one row keep separate provider entries", () => {
+		const db = freshDb();
+		const at = 1_000_000;
+
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "a",
+				modelID: KEY,
+				providerID: "p1",
+				sessionID: "s1",
+				working: true,
+			},
+			at,
+		);
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "b",
+				modelID: KEY,
+				providerID: "p2",
+				sessionID: "s2",
+				working: true,
+			},
+			at + 1,
+		);
+		resetRouteMemory();
+
+		const entries = servedEntries(db, at + 2);
+		expect(entries).toHaveLength(2);
+		expect(
+			entries.map((entry) => [entry.sessionID, entry.providerID, entry.alias]),
+		).toEqual([
+			["s2", "p2", "b"],
+			["s1", "p1", "a"],
+		]);
+		expect(servedFor(db, KEY, at + 2)?.providerID).toBe("p2");
+		expect(servedForSession(db, KEY, "s1", at + 2)?.providerID).toBe("p1");
+		expect(servedForSession(db, KEY, "s2", at + 2)?.providerID).toBe("p2");
+	});
+
+	test("a session switching provider replaces only its own entry", () => {
+		const db = freshDb();
+		const at = 1_000_000;
+
+		noteServed(
+			db,
+			KEY,
+			{ alias: "a", modelID: KEY, providerID: "p1", sessionID: "s1" },
+			at,
+		);
+		noteServed(
+			db,
+			KEY,
+			{ alias: "b", modelID: KEY, providerID: "p2", sessionID: "s2" },
+			at + 1,
+		);
+		noteServed(
+			db,
+			KEY,
+			{ alias: "c", modelID: KEY, providerID: "p3", sessionID: "s1" },
+			at + 2,
+		);
+
+		const entries = servedEntries(db, at + 3);
+		expect(entries).toHaveLength(2);
+		expect(
+			entries.map((entry) => [entry.sessionID, entry.providerID, entry.alias]),
+		).toEqual([
+			["s1", "p3", "c"],
+			["s2", "p2", "b"],
+		]);
+		expect(servedForSession(db, KEY, "s1", at + 3)?.providerID).toBe("p3");
+		expect(servedForSession(db, KEY, "s2", at + 3)?.providerID).toBe("p2");
+	});
+
+	test("answered and idle update only the named session", () => {
+		const db = freshDb();
+		const at = 1_000_000;
+
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "a",
+				modelID: KEY,
+				providerID: "p1",
+				sessionID: "s1",
+				working: true,
+			},
+			at,
+		);
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "b",
+				modelID: KEY,
+				providerID: "p2",
+				sessionID: "s2",
+				working: true,
+			},
+			at + 1,
+		);
+		resetRouteMemory();
+
+		noteAnswered(db, KEY, at + 10, "s1");
+		expect(servedForSession(db, KEY, "s1", at + 11)).toMatchObject({
+			at: at + 10,
+			providerID: "p1",
+			working: false,
+		});
+		expect(servedForSession(db, KEY, "s2", at + 11)).toMatchObject({
+			at: at + 1,
+			providerID: "p2",
+			working: true,
+		});
+
+		noteIdle(db, KEY, at + 20, "s2");
+		expect(servedForSession(db, KEY, "s2", at + 21)).toMatchObject({
+			at: at + 1,
+			providerID: "p2",
+			working: false,
+		});
+		expect(servedForSession(db, KEY, "s1", at + 21)?.at).toBe(at + 10);
+	});
+
+	test("session notes expire independently", () => {
+		const db = freshDb();
+		const start = 1_000_000;
+
+		noteServed(
+			db,
+			KEY,
+			{ modelID: KEY, providerID: "p1", sessionID: "s1" },
+			start,
+		);
+		noteServed(
+			db,
+			KEY,
+			{ modelID: KEY, providerID: "p2", sessionID: "s2" },
+			start + 5 * MINUTE,
+		);
+
+		const live = servedEntries(db, start + 11 * MINUTE);
+		expect(live.map((entry) => entry.sessionID)).toEqual(["s2"]);
+		expect(servedFor(db, KEY, start + 11 * MINUTE)?.providerID).toBe("p2");
+		expect(servedEntries(db, start + 16 * MINUTE)).toEqual([]);
+	});
+
+	test("forgetServed drops one session or every session for a family", () => {
+		const db = freshDb();
+		const at = 1_000_000;
+
+		noteServed(db, KEY, route, at);
+		noteServed(
+			db,
+			KEY,
+			{ modelID: KEY, providerID: "p1", sessionID: "s1" },
+			at + 1,
+		);
+		noteServed(
+			db,
+			KEY,
+			{ modelID: KEY, providerID: "p2", sessionID: "s2" },
+			at + 2,
+		);
+		noteServed(
+			db,
+			"beta",
+			{ modelID: "beta", providerID: "p3", sessionID: "s3" },
+			at + 3,
+		);
+
+		forgetServed(db, KEY, "s1");
+		expect(
+			servedEntries(db, at + 4)
+				.map((entry) => `${entry.familyKey}:${entry.sessionID ?? "legacy"}`)
+				.sort(),
+		).toEqual(["beta:s3", `${KEY}:legacy`, `${KEY}:s2`]);
+
+		forgetServed(db, KEY);
+		expect(servedEntries(db, at + 4).map((entry) => entry.familyKey)).toEqual([
+			"beta",
+		]);
+
+		forgetAllServed(db);
+		expect(servedEntries(db, at + 4)).toEqual([]);
+	});
+
+	test("legacy rows remain readable alongside session rows", () => {
+		const db = freshDb();
+		const at = 1_000_000;
+
+		db.query("INSERT INTO settings (key, value) VALUES (?, ?)").run(
+			`served:${KEY}`,
+			JSON.stringify({ at, modelID: KEY, providerID: "p3" }),
+		);
+		noteServed(
+			db,
+			KEY,
+			{ modelID: KEY, providerID: "p1", sessionID: "s1" },
+			at + 1,
+		);
+
+		const entries = servedEntries(db, at + 2);
+		expect(entries).toHaveLength(2);
+		expect(
+			entries.find((entry) => entry.sessionID === undefined),
+		).toMatchObject({ familyKey: KEY, providerID: "p3" });
+		expect(entries.find((entry) => entry.sessionID === "s1")).toMatchObject({
+			familyKey: KEY,
+			providerID: "p1",
+		});
+		expect(servedFor(db, KEY, at + 2)?.providerID).toBe("p1");
+		expect(servedForSession(db, KEY, "s1", at + 2)?.providerID).toBe("p1");
+		forgetServed(db, KEY, "s1");
+		expect(servedEntries(db, at + 2).map((entry) => entry.providerID)).toEqual([
+			"p3",
+		]);
 	});
 });
 

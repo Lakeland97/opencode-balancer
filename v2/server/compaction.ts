@@ -137,7 +137,7 @@ export function targetsForFamily(family: ModelFamily): SessionTarget[] {
 				familyKey: family.key,
 				free: true,
 				modelID: route.freeVariant.modelID,
-				package: route.package,
+				package: route.freeVariant.package,
 				providerID: route.providerID,
 			});
 		}

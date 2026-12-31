@@ -129,9 +129,9 @@ export function writeUse(db: Database, input: Pair): UseWriteResult {
  * models. Every row that holds it heads there, and a row that does not hold it
  * gains it: the alternative is a pick the router cannot spend, which is exactly
  * what "I clicked use and nothing happened" was. Adoption records the provider
- * as a target of the row so the row's panel shows it too, and a provider that
- * speaks another wire format — or offers nothing like this model — is refused in
- * words rather than stored and failed later.
+ * as a target of the row so the row's panel shows it too, whatever package that
+ * provider's model speaks; only a provider that offers nothing like this model
+ * is refused in words rather than stored and failed later.
  *
  * The pick itself is still one-shot and per provider; this only makes sure the
  * provider can answer for the rows that ask.

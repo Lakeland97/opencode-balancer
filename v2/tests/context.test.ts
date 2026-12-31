@@ -15,6 +15,7 @@ import {
 	parseContextKeep,
 	parseLimit,
 	parseUnknownWindow,
+	readActiveTurnTrim,
 	readBuffer,
 	readBufferEnforcement,
 	readBufferSpec,
@@ -26,16 +27,19 @@ import {
 	readLimitSpec,
 	readModelLimit,
 	readModelLimitSpec,
+	readToolResultCollapse,
 	readUnknownWindowFallback,
 	readUnknownWindowMode,
 	readUnknownWindowSize,
 	readUnknownWindowTokens,
+	setActiveTurnTrim,
 	setBuffer,
 	setBufferEnforcement,
 	setContextKeep,
 	setContextMode,
 	setLimit,
 	setModelLimit,
+	setToolResultCollapse,
 	setUnknownWindowMode,
 	setUnknownWindowSize,
 	unknownWindowTokens,
@@ -970,5 +974,50 @@ describe("the measured summary prompt", () => {
 		writeCompactPromptTokens(db, Number.NaN);
 		writeCompactPromptTokens(db, 0);
 		expect(readCompactPromptTokens(db)).toBe(1_000);
+	});
+});
+
+describe("the active-turn trim and tool-result collapse switches", () => {
+	test("active-turn trim and tool-result collapse default off", () => {
+		const db = freshDb();
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readToolResultCollapse(db)).toBe(false);
+		// No raw row is written by reading; absence means off.
+		const rows = db
+			.query<{ value: string }, []>(
+				"SELECT value FROM settings WHERE key = 'context_collapse_tool_results'",
+			)
+			.all();
+		expect(rows).toEqual([]);
+	});
+
+	test("the two switches persist and the collapse read stays effective", () => {
+		const db = freshDb();
+		setActiveTurnTrim(db, true);
+		setToolResultCollapse(db, true);
+		expect(readActiveTurnTrim(db)).toBe(true);
+		expect(readToolResultCollapse(db)).toBe(true);
+
+		// Turning the parent off makes collapse read false even though its raw
+		// row still says "1".
+		setActiveTurnTrim(db, false);
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readToolResultCollapse(db)).toBe(false);
+		expect(
+			db
+				.query<{ value: string }, []>(
+					"SELECT value FROM settings WHERE key = 'context_collapse_tool_results'",
+				)
+				.get()?.value,
+		).toBe("1");
+	});
+
+	test("legacy and unrelated settings do not switch the new behavior on", () => {
+		const db = freshDb();
+		db.query(
+			"INSERT INTO settings (key, value) VALUES ('some_legacy_flag', '1')",
+		).run();
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readToolResultCollapse(db)).toBe(false);
 	});
 });

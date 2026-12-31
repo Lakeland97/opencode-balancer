@@ -17,11 +17,13 @@ import {
 	cutFor,
 	DEFAULT_PERCENT,
 	formatTokens,
+	readActiveTurnTrim,
 	readBuffer,
 	readBufferEnforcement,
 	readContextKeep,
 	readContextMode,
 	readLimit,
+	readToolResultCollapse,
 	readUnknownWindowMode,
 	readUnknownWindowSize,
 	readUnknownWindowTokens,
@@ -42,7 +44,9 @@ import { writeCheckEvery, writeCheckEveryAuto } from "./check-every";
 import { invalidateCatalog } from "./connectors";
 import { syncAccounts } from "./import-credentials";
 import { clearLog, readLog, recordLog } from "./log";
+import { servedEntries } from "./route-memory";
 import {
+	writeActiveTurnTrim,
 	writeBalancing,
 	writeBufferEnforcement,
 	writeContextBuffer,
@@ -50,6 +54,7 @@ import {
 	writeContextLimit,
 	writeContextMode,
 	writeModelLimit,
+	writeToolResultCollapse,
 	writeUnknownWindowMode,
 	writeUnknownWindowSize,
 } from "./settings";
@@ -82,7 +87,32 @@ function accountNote(db: Database, account: Account) {
 	});
 }
 
-function accountLine(db: Database, account: Account, used?: UsedAccount) {
+function servingAccounts(db: Database) {
+	return new Set(
+		servedEntries(db).map(
+			(entry) => `${entry.providerID}\u0000${entry.alias ?? ""}`,
+		),
+	);
+}
+
+function accountInUse(
+	account: Account,
+	used: UsedAccount | undefined,
+	serving: ReadonlySet<string>,
+) {
+	return (
+		!account.disabled &&
+		(serving.has(`${account.providerID}\u0000${account.alias}`) ||
+			(used?.providerID === account.providerID && used.alias === account.alias))
+	);
+}
+
+function accountLine(
+	db: Database,
+	account: Account,
+	used: UsedAccount | undefined,
+	serving: ReadonlySet<string>,
+) {
 	const limited = account.rateLimitedUntil != null;
 	// A park is cleared by the next attempt, so any park at all reads as
 	// limited. `active` means the balancer can route to the credential: switched
@@ -90,10 +120,7 @@ function accountLine(db: Database, account: Account, used?: UsedAccount) {
 	// rows, which is the question `list` is answering.
 	const marks: string[] = routeMarkers({
 		active: !account.disabled && !limited,
-		inUse:
-			!account.disabled &&
-			used?.providerID === account.providerID &&
-			used.alias === account.alias,
+		inUse: accountInUse(account, used, serving),
 		limited,
 	}).map((marker) => copy[marker]);
 	if (account.disabled) marks.push("disabled");
@@ -130,6 +157,8 @@ function settingsLines(db: Database) {
 	const enforcement = readBufferEnforcement(db);
 	const mode = readContextMode(db);
 	const keep = mode === "rolling" ? readContextKeep(db) : undefined;
+	const activeTurnTrim = readActiveTurnTrim(db);
+	const toolResultCollapse = readToolResultCollapse(db);
 	const unknownMode = readUnknownWindowMode(db);
 	const unknownSize = readUnknownWindowSize(db);
 	const unknownTokens = readUnknownWindowTokens(db);
@@ -170,6 +199,14 @@ function settingsLines(db: Database) {
 					}`,
 				]
 			: []),
+		`Active-turn trim: ${activeTurnTrim ? "on" : "off"}`,
+		`Tool-result collapse: ${
+			activeTurnTrim
+				? toolResultCollapse
+					? "on"
+					: "off"
+				: "off (needs active-turn trim)"
+		}`,
 		`Unpublished window: ${unknownWindowModeLabel(unknownMode)}`,
 		...unknownSizeLine,
 		`Check every: ${effective}${storedNote}`,
@@ -186,6 +223,7 @@ function errorList(db: Database) {
 		return "No credential is sitting out a rate limit.";
 	}
 	const used = mostRecentlyUsed(db);
+	const serving = servingAccounts(db);
 	return accounts
 		.map((account) => {
 			// The same markers the `list` row carries: a parked credential that
@@ -193,10 +231,7 @@ function errorList(db: Database) {
 			// one keeps its switch word.
 			const marks: string[] = routeMarkers({
 				active: false,
-				inUse:
-					!account.disabled &&
-					used?.providerID === account.providerID &&
-					used.alias === account.alias,
+				inUse: accountInUse(account, used, serving),
 				limited: true,
 			}).map((marker) => copy[marker]);
 			if (account.disabled) marks.push("disabled");
@@ -252,7 +287,10 @@ function accountList(db: Database, providerID?: string) {
 	const accounts = orderedAccounts(db, providerID);
 	if (accounts.length === 0) return "No accounts saved.";
 	const used = mostRecentlyUsed(db);
-	return accounts.map((account) => accountLine(db, account, used)).join("\n");
+	const serving = servingAccounts(db);
+	return accounts
+		.map((account) => accountLine(db, account, used, serving))
+		.join("\n");
 }
 
 /**
@@ -340,6 +378,8 @@ export async function runCommand({
 			"  buffer <always|necessary>    Change only when the buffer applies",
 			"  mode compact|rolling|trim    Compact at the limit, roll the last kept tokens, or trim the oldest turns to the limit",
 			"  keep <value|default>         Rolling-only: tokens the rolling window keeps (default 15k)",
+			"  midturn on | off             Let rolling/trim prune inside a tool or assistant turn",
+			"  collapse on | off            With midturn on, save trimmed tool results to temp files and send stubs",
 			"  unknown auto|largest|smallest|manual|custom|<value>|default",
 			"                               When a provider does not publish a window: auto borrows the published window most providers agree on (smallest on a tie); largest/smallest borrow that extreme; custom (or manual) uses one custom size; <value> sets the custom size",
 			"  check on [length] | off | <length> | default",
@@ -479,6 +519,20 @@ export async function runCommand({
 		if (args.length !== 1) return "Usage: /balancer keep <value|default>";
 		const value = args[0];
 		return writeContextKeep(db, value === "default" ? "" : value).message;
+	}
+
+	if (action === "midturn") {
+		if (args.length !== 1 || (args[0] !== "on" && args[0] !== "off")) {
+			return "Usage: /balancer midturn on | off";
+		}
+		return writeActiveTurnTrim(db, args[0] === "on").message;
+	}
+
+	if (action === "collapse") {
+		if (args.length !== 1 || (args[0] !== "on" && args[0] !== "off")) {
+			return "Usage: /balancer collapse on | off";
+		}
+		return writeToolResultCollapse(db, args[0] === "on").message;
 	}
 
 	if (action === "unknown") {
@@ -623,15 +677,13 @@ export async function runCommand({
 		const entries = orderedAccounts(db);
 		if (entries.length === 0) return "No providers saved.";
 		const used = mostRecentlyUsed(db);
+		const serving = servingAccounts(db);
 		return entries
 			.map((account, index) => {
 				const limited = account.rateLimitedUntil != null;
 				const marks: string[] = routeMarkers({
 					active: !account.disabled && !limited,
-					inUse:
-						!account.disabled &&
-						used?.providerID === account.providerID &&
-						used.alias === account.alias,
+					inUse: accountInUse(account, used, serving),
 					limited,
 				}).map((marker) => copy[marker]);
 				if (account.disabled) marks.push("disabled");

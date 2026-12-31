@@ -3,6 +3,7 @@
 // the folder the host loads.
 const copy = Object.freeze({
 	active: "active",
+	activeTurnTrim: "active-turn trim",
 	addTarget: "add target",
 	always: "always",
 	apply: "apply",
@@ -42,6 +43,8 @@ const copy = Object.freeze({
 	noProviders: "no providers saved",
 	noReason: "no reason was recorded for this park",
 	notReadYet: "not read yet",
+	off: "off",
+	on: "on",
 	open: "Open Balancer",
 	openSession: "Open a session first.",
 	pending: "pending",
@@ -53,6 +56,7 @@ const copy = Object.freeze({
 	resets: "resets",
 	rolling: "rolling",
 	title: "Balancer",
+	toolResultCollapse: "collapse tool results",
 	trim: "trim to limit",
 	unknownWindow: "unpublished window",
 	unknownWindowAuto: "dynamic (auto)",

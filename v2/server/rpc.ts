@@ -9,23 +9,26 @@ import {
 	readLimitedUntil,
 } from "../core/accounts";
 import {
+	readActiveTurnTrim,
 	readBuffer,
 	readBufferEnforcement,
 	readContextKeep,
 	readContextMode,
 	readLimit,
+	readToolResultCollapse,
 	readUnknownWindowMode,
 	readUnknownWindowSize,
 } from "../core/context";
 import { getBalancingEnabled } from "../core/priority";
 import { getRebalanceAuto, readRebalance } from "../core/rebalance";
 import { Balancer } from "../rpc";
-import { listChainRows, routableModelsFor, sameWire } from "./chain-actions";
+import { listChainRows, routableModelsFor } from "./chain-actions";
 import { writeCheckEvery, writeCheckEveryAuto } from "./check-every";
 import { nextCheckAt } from "./hooks";
 import { clearLog, readLog } from "./log";
 import { servedEntries } from "./route-memory";
 import {
+	writeActiveTurnTrim,
 	writeBalancing,
 	writeBufferEnforcement,
 	writeContextBuffer,
@@ -33,6 +36,7 @@ import {
 	writeContextLimit,
 	writeContextMode,
 	writeModelLimit,
+	writeToolResultCollapse,
 	writeUnknownWindowMode,
 	writeUnknownWindowSize,
 } from "./settings";
@@ -81,8 +85,9 @@ export async function registerBalancerRpc({
 		},
 
 		chainModels: async (input) => {
-			const { providerID, package: wire } = input as {
+			const { providerID } = input as {
 				providerID: string;
+				// Accepted for older clients; every package is listed now.
 				package?: string;
 			};
 			// The declared host rows merged with the catalog's family routes for
@@ -92,9 +97,6 @@ export async function registerBalancerRpc({
 			const seen = new Set<string>();
 			const models: Array<{ modelID: string; name: string }> = [];
 			for (const model of candidates) {
-				// A row speaks one wire format; a model from another would be
-				// refused when it was added, so it must not be offered here.
-				if (wire !== undefined && !sameWire(model.package, wire)) continue;
 				if (seen.has(model.modelID)) continue;
 				seen.add(model.modelID);
 				models.push({ modelID: model.modelID, name: model.name });
@@ -153,8 +155,10 @@ export async function registerBalancerRpc({
 		// means the built-in 15k. The keep is returned in every mode so turning
 		// rolling on still says what it will keep; the panels hide it otherwise.
 		contextMode: async () => ({
+			activeTurnTrim: readActiveTurnTrim(db),
 			keep: readContextKeep(db) ?? "",
 			mode: readContextMode(db),
+			toolResultCollapse: readToolResultCollapse(db),
 		}),
 
 		// Which rows are being served right now, and by what. Read from the same
@@ -174,6 +178,7 @@ export async function registerBalancerRpc({
 					label: byKey.get(entry.familyKey)?.label ?? entry.familyKey,
 					modelID: entry.modelID,
 					providerID: entry.providerID,
+					...(entry.sessionID ? { sessionID: entry.sessionID } : {}),
 					variant: entry.variant ?? "",
 					working: Boolean(entry.working),
 				})),
@@ -299,6 +304,11 @@ export async function registerBalancerRpc({
 			value: readRebalance(db) ?? "",
 		}),
 
+		setActiveTurnTrim: async (input) => {
+			const { enabled } = input as { enabled: boolean };
+			return writeActiveTurnTrim(db, enabled);
+		},
+
 		setBalancing: async (input) => {
 			const { enabled } = input as { enabled: boolean };
 			return writeBalancing(db, enabled);
@@ -360,6 +370,11 @@ export async function registerBalancerRpc({
 		setRebalanceAuto: async (input) => {
 			const { enabled } = input as { enabled: boolean };
 			return writeCheckEveryAuto(db, enabled);
+		},
+
+		setToolResultCollapse: async (input) => {
+			const { enabled } = input as { enabled: boolean };
+			return writeToolResultCollapse(db, enabled);
 		},
 
 		setUnknownWindowMode: async (input) => {

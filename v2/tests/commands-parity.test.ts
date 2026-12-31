@@ -3,12 +3,14 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { markAccountUsed, saveAccount } from "../core/accounts";
 import { getStoredChain, saveChain } from "../core/chains";
 import {
+	readActiveTurnTrim,
 	readBuffer,
 	readBufferEnforcement,
 	readContextKeep,
 	readContextMode,
 	readLimit,
 	readModelLimit,
+	readToolResultCollapse,
 	readUnknownWindowFallback,
 	readUnknownWindowMode,
 	readUnknownWindowSize,
@@ -189,6 +191,74 @@ describe("command read parity", () => {
 		expect(out).toContain("Buffer: 20");
 		expect(out).toContain("at 180k");
 	});
+	test("midturn and collapse commands write, report and depend on each other", async () => {
+		const db = freshDb();
+		const help = await runCommand({ ctx: {} as never, db, raw: "help" });
+		expect(help).toContain("midturn");
+		expect(help).toContain("collapse");
+
+		const refused = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "collapse on",
+		});
+		expect(refused).toContain("active-turn trim");
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readToolResultCollapse(db)).toBe(false);
+
+		const active = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "midturn on",
+		});
+		expect(active).toContain("on");
+		expect(readActiveTurnTrim(db)).toBe(true);
+		expect(readToolResultCollapse(db)).toBe(false);
+
+		const collapseOn = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "collapse on",
+		});
+		expect(collapseOn).toContain("on");
+		expect(readToolResultCollapse(db)).toBe(true);
+		const settings = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(settings).toContain("Active-turn trim: on");
+		expect(settings).toContain("Tool-result collapse: on");
+
+		const off = await runCommand({ ctx: {} as never, db, raw: "midturn off" });
+		expect(off).toContain("off");
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readToolResultCollapse(db)).toBe(false);
+		const after = await runCommand({
+			ctx: {} as never,
+			db,
+			raw: "settings",
+		});
+		expect(after).toContain("Active-turn trim: off");
+		expect(after).toContain(
+			"Tool-result collapse: off (needs active-turn trim)",
+		);
+
+		expect(
+			await runCommand({ ctx: {} as never, db, raw: "midturn maybe" }),
+		).toContain("Usage:");
+		expect(
+			await runCommand({ ctx: {} as never, db, raw: "collapse" }),
+		).toContain("Usage:");
+	});
+
+	test("the settings summary marks collapse as dependent when the parent is off", async () => {
+		const db = freshDb();
+		const out = await runCommand({ ctx: {} as never, db, raw: "settings" });
+		expect(out).toContain("Active-turn trim: off");
+		expect(out).toContain("Tool-result collapse: off (needs active-turn trim)");
+	});
+
 	test("mode and keep commands write the context settings and show in settings", async () => {
 		const db = freshDb();
 		const mode = await runCommand({
@@ -655,6 +725,101 @@ describe("review parity cases", () => {
 		const second = lines.find((line) => line.includes("2. p2")) ?? "";
 		expect(first).not.toContain("in use");
 		expect(second).toContain("in use");
+	});
+
+	test("two sessions on one row mark both chain targets in use", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		saveAccount(db, "p2", "a", apiAuth("k2"));
+		saveChain(db, {
+			...chainFixture(),
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: KEY,
+					providerID: "p1",
+				},
+				{
+					baseURL: "https://p2.invalid/v1",
+					modelID: KEY,
+					providerID: "p2",
+				},
+			],
+		});
+		const ctx = {
+			model: {
+				list: async () => ({
+					data: [connectorModel("p1"), connectorModel("p2")],
+				}),
+			},
+		} as never;
+		const at = Date.now();
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "a",
+				modelID: KEY,
+				providerID: "p1",
+				sessionID: "s1",
+			},
+			at,
+		);
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "a",
+				modelID: KEY,
+				providerID: "p2",
+				sessionID: "s2",
+			},
+			at + 1,
+		);
+
+		const out = await runCommand({ ctx, db, raw: `chain ${KEY}` });
+		const lines = out.split("\n");
+		const first = lines.find((line) => line.includes("1. p1")) ?? "";
+		const second = lines.find((line) => line.includes("2. p2")) ?? "";
+		expect(first).toContain("[in use]");
+		expect(second).toContain("[in use]");
+	});
+
+	test("list and priority mark every served provider in use", async () => {
+		const db = freshDb();
+		saveAccount(db, "p1", "a", apiAuth("k1"));
+		saveAccount(db, "p2", "a", apiAuth("k2"));
+		const at = Date.now();
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "a",
+				modelID: KEY,
+				providerID: "p1",
+				sessionID: "s1",
+			},
+			at,
+		);
+		noteServed(
+			db,
+			KEY,
+			{
+				alias: "a",
+				modelID: KEY,
+				providerID: "p2",
+				sessionID: "s2",
+			},
+			at + 1,
+		);
+
+		for (const raw of ["list", "priority"]) {
+			const lines = (await runCommand({ ctx: {} as never, db, raw })).split(
+				"\n",
+			);
+			expect(lines.find((line) => line.includes("p1/a"))).toContain("[in use]");
+			expect(lines.find((line) => line.includes("p2/a"))).toContain("[in use]");
+		}
 	});
 	test("trailing arguments are refused before any write", async () => {
 		const db = freshDb();

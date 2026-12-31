@@ -133,8 +133,10 @@ export function BalancerPanel(props: {
 		value: "",
 	});
 	const [contextMode, setContextMode] = createSignal<ContextModeState>({
+		activeTurnTrim: false,
 		keep: "",
 		mode: "compact",
+		toolResultCollapse: false,
 	});
 	const [unknownWindow, setUnknownWindow] = createSignal<UnknownWindowState>({
 		mode: "auto",
@@ -409,10 +411,11 @@ export function BalancerPanel(props: {
 		return [...names.entries()].map(([value, title]) => ({ title, value }));
 	};
 
-	const chooseModel = async (providerID: string, wire?: string) => {
+	const chooseModel = async (providerID: string) => {
 		let data: { models: { modelID: string; name: string }[] };
 		try {
-			data = (await client.chainModels({ package: wire, providerID })) as {
+			// The list is provider-wide: any model can be added to any row.
+			data = (await client.chainModels({ providerID })) as {
 				models: { modelID: string; name: string }[];
 			};
 		} catch (error) {
@@ -465,7 +468,7 @@ export function BalancerPanel(props: {
 		}
 		const providerID = await pick(copy.provider, choices);
 		if (providerID === undefined) return;
-		const modelID = await chooseModel(providerID, chain.package);
+		const modelID = await chooseModel(providerID);
 		if (modelID === undefined) return;
 		const reply = await run(() =>
 			client.chainAdd({ key: chain.key, modelID, providerID }),
@@ -565,7 +568,27 @@ export function BalancerPanel(props: {
 				activate: () => void editMode(),
 				id: "mode",
 			},
+			{
+				activate: () =>
+					void run(() =>
+						client.setActiveTurnTrim({
+							enabled: !contextMode().activeTurnTrim,
+						}),
+					),
+				id: "active-turn-trim",
+			},
 		];
+		if (contextMode().activeTurnTrim) {
+			list.push({
+				activate: () =>
+					void run(() =>
+						client.setToolResultCollapse({
+							enabled: !contextMode().toolResultCollapse,
+						}),
+					),
+				id: "tool-result-collapse",
+			});
+		}
 		// The rolling keep only applies in rolling mode; hiding it otherwise
 		// keeps it from reading as an active control. The stored value stays in
 		// state so switching back to rolling shows it again.
@@ -917,7 +940,11 @@ export function BalancerPanel(props: {
 	 * model was answering.
 	 */
 	const servedContext = () => {
-		const windows = inUse()
+		const mine = inUse().filter(
+			(entry) => entry.sessionID === props.panel.sessionID,
+		);
+		const serving = mine.length > 0 ? mine : inUse();
+		const windows = serving
 			.map((entry) => {
 				const row = chains().find((chain) => chain.key === entry.familyKey);
 				const target = matchingTarget(
@@ -1014,6 +1041,18 @@ export function BalancerPanel(props: {
 							? ` (${formatTokens(contextKeepTokens(contextMode().keep, cut()))})`
 							: ""
 					}`}</text>
+				</box>
+			</Show>
+			<box id={itemID("active-turn-trim")}>
+				<text>{`${mark("active-turn-trim")} ${copy.activeTurnTrim}: ${
+					contextMode().activeTurnTrim ? copy.on : copy.off
+				}`}</text>
+			</box>
+			<Show when={contextMode().activeTurnTrim}>
+				<box id={itemID("tool-result-collapse")}>
+					<text>{`${mark("tool-result-collapse")} ${
+						copy.toolResultCollapse
+					}: ${contextMode().toolResultCollapse ? copy.on : copy.off}`}</text>
 				</box>
 			</Show>
 			<box id={itemID("unknown-window-mode")}>

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
 	allCollapsed,
 	providerEntries,
@@ -168,5 +169,16 @@ describe("serving lines", () => {
 	});
 	test("says nothing extra when the asked level is the applied one", () => {
 		expect(servingLine(serving(), now).note).toBe("");
+	});
+});
+
+describe("provider-agnostic TUI", () => {
+	test("chain model requests do not pass a wire package", () => {
+		const panel = readFileSync(
+			new URL("../tui/panel.tsx", import.meta.url),
+			"utf8",
+		);
+		expect(panel).toContain("client.chainModels({ providerID })");
+		expect(panel).not.toContain("chain.package");
 	});
 });

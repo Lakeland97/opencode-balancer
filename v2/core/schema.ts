@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { LEGACY_STORED_SUFFIXES } from "./chains";
 
 const authTypes = new Set(["api", "oauth", "wellknown"]);
 
@@ -431,7 +432,20 @@ function recreateModelChainTargets(db: Database) {
 		"provider_id",
 		"model_id",
 		"base_url",
+		"package",
 	]);
+	// Rows written before v3 have no target package. The row's own package was
+	// what routed them then, so the migration backfills it rather than leaving
+	// the target without one.
+	const chainPackages = new Map<string, string>();
+	for (const row of selectExisting(db, "model_chains", [
+		"family_key",
+		"package",
+	])) {
+		if (typeof row.family_key === "string" && typeof row.package === "string") {
+			chainPackages.set(row.family_key, row.package);
+		}
+	}
 
 	db.exec(`
         DROP TABLE IF EXISTS model_chain_targets_new;
@@ -441,14 +455,18 @@ function recreateModelChainTargets(db: Database) {
             provider_id TEXT NOT NULL,
             model_id TEXT NOT NULL,
             base_url TEXT NOT NULL,
+            package TEXT,
             PRIMARY KEY (family_key, provider_id, model_id)
         );
     `);
 
-	const insert = db.query<unknown, [string, number, string, string, string]>(
+	const insert = db.query<
+		unknown,
+		[string, number, string, string, string, string | null]
+	>(
 		`INSERT OR REPLACE INTO model_chain_targets_new
-             (family_key, position, provider_id, model_id, base_url)
-         VALUES (?, ?, ?, ?, ?)`,
+             (family_key, position, provider_id, model_id, base_url, package)
+         VALUES (?, ?, ?, ?, ?, ?)`,
 	);
 	for (const row of rows) {
 		if (
@@ -463,12 +481,17 @@ function recreateModelChainTargets(db: Database) {
 			typeof row.position === "number" && Number.isInteger(row.position)
 				? row.position
 				: 0;
+		const packageName =
+			typeof row.package === "string" && row.package.length > 0
+				? row.package
+				: (chainPackages.get(row.family_key) ?? null);
 		insert.run(
 			row.family_key,
 			position,
 			row.provider_id,
 			row.model_id,
 			row.base_url,
+			packageName,
 		);
 	}
 
@@ -476,6 +499,36 @@ function recreateModelChainTargets(db: Database) {
         DROP TABLE IF EXISTS model_chain_targets;
         ALTER TABLE model_chain_targets_new RENAME TO model_chain_targets;
     `);
+}
+
+/**
+ * Adds the v3 legacy marker to an existing `model_chains` table.
+ *
+ * `CREATE TABLE IF NOT EXISTS` does not touch a table that already exists, so
+ * a v2 database needs the guarded ALTER. The marker is set for the rows present
+ * at that moment only: every one of them predates v3, and a row created later
+ * must never be folded onto a canonical key by accident.
+ */
+function ensureLegacyKeyColumn(db: Database) {
+	if (tableColumns(db, "model_chains").has("legacy_key")) return;
+	db.exec(
+		"ALTER TABLE model_chains ADD COLUMN legacy_key INTEGER NOT NULL DEFAULT 0",
+	);
+	const rows = selectExisting(db, "model_chains", ["family_key"]);
+	const mark = db.query<unknown, [string]>(
+		"UPDATE model_chains SET legacy_key = 1 WHERE family_key = ?",
+	);
+	for (const row of rows) {
+		if (typeof row.family_key !== "string") continue;
+		if (hasLegacyStoredSuffix(row.family_key)) mark.run(row.family_key);
+	}
+}
+
+function hasLegacyStoredSuffix(key: string) {
+	for (const suffix of LEGACY_STORED_SUFFIXES) {
+		if (key.endsWith(suffix) && key.length > suffix.length) return true;
+	}
+	return /-package-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key);
 }
 
 const requiredColumns: Record<string, string[]> = {
@@ -509,8 +562,9 @@ const requiredColumns: Record<string, string[]> = {
 		"provider_id",
 		"model_id",
 		"base_url",
+		"package",
 	],
-	model_chains: ["family_key", "label", "package", "updated_at"],
+	model_chains: ["family_key", "label", "package", "updated_at", "legacy_key"],
 	pending_connections: [
 		"id",
 		"provider_id",
@@ -564,7 +618,14 @@ export function migrate(db: Database) {
 	// Server and TUI plugin instances migrate the same database concurrently on
 	// every opencode start; recreating tables when nothing changed turns that
 	// into a lock/drop race ("database is locked", "no such table: accounts_new").
-	if (hasMigration(db, 1) && hasMigration(db, 2) && schemaIsCurrent(db)) return;
+	if (
+		hasMigration(db, 1) &&
+		hasMigration(db, 2) &&
+		hasMigration(db, 3) &&
+		schemaIsCurrent(db)
+	) {
+		return;
+	}
 
 	const apply = db.transaction(() => {
 		db.exec(`
@@ -572,7 +633,8 @@ export function migrate(db: Database) {
                 family_key TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
                 package TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                legacy_key INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS model_chain_targets (
                 family_key TEXT NOT NULL,
@@ -580,9 +642,11 @@ export function migrate(db: Database) {
                 provider_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 base_url TEXT NOT NULL,
+                package TEXT,
                 PRIMARY KEY (family_key, provider_id, model_id)
             );
         `);
+		ensureLegacyKeyColumn(db);
 		recreateAccounts(db);
 		recreateProviderState(db);
 		recreatePendingConnections(db);
@@ -601,6 +665,11 @@ export function migrate(db: Database) {
 			db.query(
 				"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
 			).run(2, Date.now());
+		}
+		if (!hasMigration(db, 3)) {
+			db.query(
+				"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			).run(3, Date.now());
 		}
 	});
 

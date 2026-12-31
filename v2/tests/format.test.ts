@@ -190,6 +190,44 @@ describe("credential detail", () => {
 				?.modelID,
 		).toBe("deepseek-v4.1-flash");
 	});
+	test("two providers on the same row each show their own serving note", () => {
+		const serving = [
+			served({
+				alias: "a",
+				familyKey: "deepseek",
+				modelID: "deepseek-v4.1-flash",
+				providerID: "p1",
+				sessionID: "s1",
+			}),
+			served({
+				alias: "a",
+				familyKey: "deepseek",
+				modelID: "deepseek-v4.1-flash-1214",
+				providerID: "p2",
+				sessionID: "s2",
+			}),
+		];
+		expect(
+			credentialDetail({
+				account: account({ alias: "a", providerID: "p1" }),
+				alias: "a",
+				now,
+				providerID: "p1",
+				resets: "resets",
+				serving,
+			}),
+		).toContain("p1/deepseek-v4.1-flash");
+		expect(
+			credentialDetail({
+				account: account({ alias: "a", providerID: "p2" }),
+				alias: "a",
+				now,
+				providerID: "p2",
+				resets: "resets",
+				serving,
+			}),
+		).toContain("p2/deepseek-v4.1-flash-1214");
+	});
 });
 
 describe("time ago", () => {

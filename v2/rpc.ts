@@ -204,9 +204,17 @@ export const balancerDefinition = {
 			input: empty,
 			// Whether a conversation at its limit is compacted, rolled to its
 			// newest turns, or trimmed to the limit by dropping only its oldest
-			// turns; and how many tokens the rolling window keeps as typed, empty
-			// meaning the built-in 15k.
-			output: object({ keep: str, mode: str }, ["mode", "keep"]),
+			// turns; how many tokens the rolling window keeps as typed (empty
+			// means the built-in 15k); and the two dependent mid-turn switches.
+			output: object(
+				{
+					activeTurnTrim: bool,
+					keep: str,
+					mode: str,
+					toolResultCollapse: bool,
+				},
+				["mode", "keep", "activeTurnTrim", "toolResultCollapse"],
+			),
 		},
 		inUse: {
 			input: empty,
@@ -230,6 +238,8 @@ export const balancerDefinition = {
 								/** The connector's own model id, after any free swap. */
 								modelID: str,
 								providerID: str,
+								/** The session whose request served this row, when known. */
+								sessionID: str,
 								/** The thinking level that request asked for, or empty. */
 								variant: str,
 								/** True while a request to this target is still open. */
@@ -324,6 +334,10 @@ export const balancerDefinition = {
 				"value",
 			]),
 		},
+		setActiveTurnTrim: {
+			input: object({ enabled: bool }, ["enabled"]),
+			output: result,
+		},
 		setBalancing: {
 			input: object({ enabled: bool }, ["enabled"]),
 			output: result,
@@ -373,6 +387,10 @@ export const balancerDefinition = {
 			output: result,
 		},
 		setRebalanceAuto: {
+			input: object({ enabled: bool }, ["enabled"]),
+			output: result,
+		},
+		setToolResultCollapse: {
 			input: object({ enabled: bool }, ["enabled"]),
 			output: result,
 		},

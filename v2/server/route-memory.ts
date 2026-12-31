@@ -34,6 +34,8 @@ type Served = {
 	applied?: string;
 	modelID: string;
 	providerID: string;
+	/** The conversation this note belongs to, when stored per session. */
+	sessionID?: string;
 	/** The thinking level the request asked for, when it asked for one. */
 	variant?: string;
 	/**
@@ -156,6 +158,35 @@ function deleteRow(db: Database, key: string) {
 	} catch {}
 }
 
+type StoredServedKey = {
+	familyKey: string;
+	sessionID?: string;
+};
+
+/**
+ * Served notes are filed per family and, once a request names its conversation,
+ * per session. The legacy `served:<family>` key is still written and read when
+ * no session is known (old notes and direct tests), so upgrades keep reading
+ * what the previous build stored.
+ */
+function servedStorageKey(familyKey: string, sessionID?: string) {
+	return sessionID
+		? `${SERVED_PREFIX}${familyKey}\u0000${sessionID}`
+		: `${SERVED_PREFIX}${familyKey}`;
+}
+
+function parseServedStorageKey(key: string): StoredServedKey | undefined {
+	if (!key.startsWith(SERVED_PREFIX)) return undefined;
+	const rest = key.slice(SERVED_PREFIX.length);
+	const separator = rest.indexOf("\u0000");
+	if (separator === -1) return { familyKey: rest };
+	const sessionID = rest.slice(separator + 1);
+	return {
+		familyKey: rest.slice(0, separator),
+		...(sessionID ? { sessionID } : {}),
+	};
+}
+
 function sameServed(left: Served | undefined, right: Served) {
 	return (
 		left !== undefined &&
@@ -167,6 +198,34 @@ function sameServed(left: Served | undefined, right: Served) {
 		left.variant === right.variant &&
 		left.working === right.working
 	);
+}
+
+/**
+ * The note at one exact key, or undefined when missing or stale.
+ *
+ * Read through the store as well as the cache: the plugin is reloaded on every
+ * edit, so the instance that answers a request is often not the one that sent
+ * it, and its cache has never seen this note.
+ */
+function liveServedAt(
+	db: Database,
+	familyKey: string,
+	sessionID: string | undefined,
+	at: number,
+): Served | undefined {
+	const session = sessionID || undefined;
+	const key = servedStorageKey(familyKey, session);
+	const { served } = storeFor(db);
+	const entry = newestOf(served.get(key), readJSON<Served>(db, key));
+	if (!entry) return undefined;
+	if (at - entry.at > SERVED_TTL_MS) {
+		served.delete(key);
+		deleteRow(db, key);
+		return undefined;
+	}
+	const live: Served = session ? { ...entry, sessionID: session } : entry;
+	served.set(key, live);
+	return live;
 }
 
 /**
@@ -182,11 +241,9 @@ export function noteAnswered(
 	db: Database,
 	familyKey: string,
 	at: number = Date.now(),
+	sessionID?: string,
 ) {
-	// Read through the store, not the cache: the plugin is reloaded on every
-	// edit, so the instance that answers a request is often not the one that
-	// sent it, and its cache has never seen this row.
-	const entry = servedFor(db, familyKey, at);
+	const entry = liveServedAt(db, familyKey, sessionID, at);
 	if (!entry) return;
 	noteServed(db, familyKey, { ...entry, working: false }, at);
 }
@@ -204,8 +261,9 @@ export function noteIdle(
 	db: Database,
 	familyKey: string,
 	at: number = Date.now(),
+	sessionID?: string,
 ) {
-	const entry = servedFor(db, familyKey, at);
+	const entry = liveServedAt(db, familyKey, sessionID, at);
 	if (!entry?.working) return;
 	noteServed(db, familyKey, { ...entry, working: false }, entry.at);
 }
@@ -219,6 +277,11 @@ export function noteServed(
 		applied?: string;
 		modelID: string;
 		providerID: string;
+		/**
+		 * The conversation this note belongs to. Omitted keeps the legacy
+		 * per-family key, so calls that cannot name a session behave as before.
+		 */
+		sessionID?: string;
 		variant?: string;
 		/**
 		 * Whether a request to this target is still open. Omitted leaves the
@@ -230,7 +293,9 @@ export function noteServed(
 	at: number = Date.now(),
 ) {
 	const { served } = storeFor(db);
-	const before = served.get(familyKey);
+	const sessionID = route.sessionID || undefined;
+	const key = servedStorageKey(familyKey, sessionID);
+	const before = served.get(key);
 	const entry: Served = {
 		agent: route.agent,
 		alias: route.alias,
@@ -238,6 +303,7 @@ export function noteServed(
 		at,
 		modelID: route.modelID,
 		providerID: route.providerID,
+		...(sessionID ? { sessionID } : {}),
 		variant: route.variant,
 		working: route.working ?? before?.working,
 	};
@@ -251,11 +317,11 @@ export function noteServed(
 	// reads in the process that served the request — and only the store write is
 	// coalesced, so the clock a *reloaded* panel sees is at most this far behind.
 	if (sameServed(before, entry) && at - (before?.at ?? 0) < SERVED_REFRESH_MS) {
-		served.set(familyKey, entry);
+		served.set(key, entry);
 		return;
 	}
-	served.set(familyKey, entry);
-	writeRow(db, `${SERVED_PREFIX}${familyKey}`, JSON.stringify(entry));
+	served.set(key, entry);
+	writeRow(db, key, JSON.stringify(entry));
 }
 
 /**
@@ -273,23 +339,34 @@ function newestOf(cached: Served | undefined, stored: Served | undefined) {
 	return stored.at > cached.at ? stored : cached;
 }
 
-/** The target this row last served with, or undefined when that is stale. */
+/**
+ * The target this row last served with, across every session and legacy note.
+ *
+ * Routing's sticky choice and the chain/command views only need the newest
+ * answer for the row; session-aware callers use `servedForSession` so two
+ * conversations on the same row do not overwrite each other.
+ */
 export function servedFor(
 	db: Database,
 	familyKey: string,
 	at: number = Date.now(),
 ): Served | undefined {
-	const key = `${SERVED_PREFIX}${familyKey}`;
-	const { served } = storeFor(db);
-	const entry = newestOf(served.get(familyKey), readJSON<Served>(db, key));
+	const entry = servedEntries(db, at).find(
+		(candidate) => candidate.familyKey === familyKey,
+	);
 	if (!entry) return undefined;
-	if (at - entry.at > SERVED_TTL_MS) {
-		served.delete(familyKey);
-		deleteRow(db, key);
-		return undefined;
-	}
-	served.set(familyKey, entry);
-	return entry;
+	const { familyKey: _familyKey, ...served } = entry;
+	return served;
+}
+
+/** The note one session left on this row, or undefined when it has none. */
+export function servedForSession(
+	db: Database,
+	familyKey: string,
+	sessionID: string,
+	at: number = Date.now(),
+): Served | undefined {
+	return liveServedAt(db, familyKey, sessionID, at);
 }
 
 /**
@@ -300,32 +377,67 @@ export function servedFor(
  * the check was meant to reconsider, so its note goes with the trails.
  */
 export function forgetAllServed(db: Database) {
-	for (const entry of servedEntries(db)) {
-		forgetServed(db, entry.familyKey);
+	storeFor(db).served.clear();
+	try {
+		db.query<unknown, [string]>("DELETE FROM settings WHERE key LIKE ?").run(
+			`${SERVED_PREFIX}%`,
+		);
+	} catch {
+		// The cache is already gone; an unreadable store has nothing to clear.
 	}
 }
 
 /**
  * Drop a row's note outright.
  *
+ * With a session, only that conversation's note goes; without one, every
+ * session's note and the legacy row note for the family are dropped.
+ *
  * A walk that produced no answer served nothing, so a note it wrote must not
  * outlive it: the panel would otherwise name a target the session never got an
  * answer from, and the next request would be charged to it.
  */
-export function forgetServed(db: Database, familyKey: string) {
+export function forgetServed(
+	db: Database,
+	familyKey: string,
+	sessionID?: string,
+) {
 	const { served } = storeFor(db);
-	served.delete(familyKey);
-	deleteRow(db, `${SERVED_PREFIX}${familyKey}`);
+	const session = sessionID || undefined;
+	if (session) {
+		const key = servedStorageKey(familyKey, session);
+		served.delete(key);
+		deleteRow(db, key);
+		return;
+	}
+	for (const key of [...served.keys()]) {
+		if (parseServedStorageKey(key)?.familyKey === familyKey) served.delete(key);
+	}
+	try {
+		const stored = db
+			.query<{ key: string }, [string]>(
+				"SELECT key FROM settings WHERE key LIKE ?",
+			)
+			.all(`${SERVED_PREFIX}%`);
+		for (const row of stored) {
+			if (parseServedStorageKey(row.key)?.familyKey === familyKey) {
+				deleteRow(db, row.key);
+			}
+		}
+	} catch {
+		// The cache is already gone; a store that cannot be read has no notes.
+	}
 }
 
 /**
  * Every row currently being served, and by which credential, model and level.
  *
  * One row can be served by one provider while another row is served by a
- * different one — a conversation split across models because a provider was
- * unavailable is exactly the case this reports. Reading the store rather than
- * the cache is what makes a reload show the same picture, and a row whose note
- * has aged out is dropped rather than reported as current.
+ * different one, and two sessions on the same row can be served by two providers
+ * at once. Each session's note lives under its own key, so both are reported
+ * rather than the latest one overwriting the other. Reading the store rather
+ * than the cache is what makes a reload show the same picture, and a note whose
+ * conversation has gone idle is dropped rather than reported as current.
  */
 export function servedEntries(
 	db: Database,
@@ -343,7 +455,7 @@ export function servedEntries(
 			try {
 				const entry = JSON.parse(row.value) as Served;
 				if (typeof entry?.at !== "number") continue;
-				rows.set(row.key.slice(SERVED_PREFIX.length), entry);
+				rows.set(row.key, entry);
 			} catch {}
 		}
 	} catch {
@@ -352,18 +464,24 @@ export function servedEntries(
 	// A note written in this run can be older than one another instance wrote to
 	// the same file — the plugin is reloaded on every edit, and each instance
 	// keeps its own cache. The timestamps settle which one is true.
-	for (const [familyKey, entry] of served) {
-		rows.set(familyKey, newestOf(entry, rows.get(familyKey)) ?? entry);
+	for (const [key, entry] of served) {
+		rows.set(key, newestOf(entry, rows.get(key)) ?? entry);
 	}
 
 	const live: Array<Served & { familyKey: string }> = [];
-	for (const [familyKey, entry] of rows) {
+	for (const [key, entry] of rows) {
 		if (at - entry.at > SERVED_TTL_MS) {
-			served.delete(familyKey);
-			deleteRow(db, `${SERVED_PREFIX}${familyKey}`);
+			served.delete(key);
+			deleteRow(db, key);
 			continue;
 		}
-		live.push({ ...entry, familyKey });
+		const parsed = parseServedStorageKey(key);
+		if (!parsed) continue;
+		live.push({
+			...entry,
+			familyKey: parsed.familyKey,
+			...(parsed.sessionID ? { sessionID: parsed.sessionID } : {}),
+		});
 	}
 	return live.sort((left, right) => right.at - left.at);
 }

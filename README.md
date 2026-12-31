@@ -69,14 +69,17 @@ session. It registers its own provider instead:
    collapsing the per-provider spellings (`deepseek/deepseek-v4.1-flash` and
    `deepseek-v4.1-flash`) into a single picker row.
 2. Picking it pins the session to `balancer`, permanently.
-3. On `model.request` the plugin chooses the credential in the balancer's order, then rewrites
-   the API root, that credential's auth, and the body's `model` field to the connector's own id.
-4. `http.response` parks a limited credential; `retry` moves the call to the next like-for-like
-   target, so failover crosses providers and steps over credentials without the session noticing.
+3. On `model.request` the plugin chooses the credential in the balancer's order and hands the
+   selected target to a local dispatch provider through a short-lived token; that provider builds
+   the target request with the target's own package, so it owns the URL, headers, body, and wire
+   shape.
+4. `http.response` parks a limited credential; the dispatcher re-encodes a retry for the next
+   target's own package, so failover crosses protocols and steps over credentials without the
+   session noticing.
 
-Families never mix wire formats: a model offered as `anthropic-compatible` gets its own row,
-because routing only rewrites the `model` field and the request shape stays whatever the package
-built.
+Rows group by exposed model, not by wire format. A row may hold chat, Messages, Responses, and
+Vercel targets at once; each target is encoded by its own provider package, so no request shape is
+assumed from another target's package.
 
 ## Model discovery
 
@@ -115,13 +118,17 @@ build numbers such as `1017` and `1214` keep their build-family fallback, and sa
 variants (`5.3` vs `5.3 Fast`) keep normal variant ordering. Automatic rows use provider priority
 as the outer order, as described under [Model chains](#model-chains).
 
-Wire-family grouping treats OpenAI-chat-compatible provider packages, including Deep Infra's, as
-one family; Anthropic, Responses, and Google packages stay separate, and unknown packages require
-an exact match. SayGM's declared base/1017/1214 routes are preserved, and a remote catalogue
-updates each route in place by provider, model, and wire identity, attaching remote free entries
-as free siblings. Chain add-target and add/create/adopt writes merge the host model list with the
-live catalogue's family routes, so declared-only or remote-catalogue providers such as Deep Infra
-offer their models to add.
+A family is the exposed model, whatever package each provider publishes it on: an OpenAI-chat
+package, an Anthropic-compatible package, both Responses protocols, Google, Vercel AI Gateway, and
+Deep Infra all join the same row when they expose the same model. Each route keeps its own package
+and endpoint evidence, and a remote catalogue updates a route in place by provider and model,
+attaching remote free entries as free siblings. Chain add-target and add/create/adopt writes merge
+the host model list with the live catalogue's family routes, so declared-only or remote-catalogue
+providers such as Deep Infra offer their models to add.
+
+Routing a target requires a provider package resolvable from the plugin tree. The host's own
+package loader is not exposed to plugins, so a package/version present only in the host fails closed
+with a clear error instead of falling back to a provider table.
 
 ## Thinking levels
 
@@ -170,8 +177,8 @@ consumed it (or on the next `use`, toggle-off, or routing-memory reset). The new
 sessions are tracked; the consumed-session set is bounded to 64 entries, and overflow evicts the
 oldest while keeping the pin. A blocked pick is still spent once its session routes, so a pick
 that can never serve does not stay `pending` forever. If the picked provider does not yet hold
-the row, `use` adopts that provider's matching model when one exists in the same wire family and
-reports the refusal otherwise; a provider with no compatible row clears the pending pick.
+the row, `use` adopts that provider's matching model whatever package it speaks and reports the
+refusal otherwise; a provider with no matching model clears the pending pick.
 
 ## Model chains
 
@@ -206,11 +213,11 @@ in one row is rejected, while the same `(provider, model)` may be used by severa
 routes with its own model id, published window and model-limit behavior. Each provider's credentials
 are tried in the order the panel shows them.
 
-Adding a target offers the provider's routable models in the row's wire family, with the host list
-merged with the live catalogue's family routes. A provider that already owns a different model in
-the row can gain another distinct matched target; `use` adopts that matching model for the row when
-the picked provider does not hold it yet, and refuses when the provider has no model in the row's
-wire family.
+Adding a target offers every routable model the provider publishes, with the host list merged with
+the live catalogue's family routes; the legacy package argument is still accepted but no longer
+filters. A provider that already owns a different model in the row can gain another distinct
+matched target; `use` adopts that matching model for the row when the picked provider does not hold
+it yet, and refuses only when the provider has no matching model at all.
 
 ```sh
 /balancer chain deepseek-v4.1-flash                        # targets, in the order they are tried
@@ -451,6 +458,21 @@ never passes through a tool continuation; a rolling/trim primary request is neve
 Compact-mode wire trimming still uses the serialized estimate and media safety there is a follow-up,
 not covered by this behavior.
 
+Rolling and trim can also prune inside an active tool or assistant turn when **active-turn trim** is
+on (`/balancer midturn on|off`): the hook then evaluates tool/assistant continuations instead of
+deferring them, still dropping only whole turns before the genuine user prompt that opened the
+active turn (an active-context match for that prompt anchors it; synthetic/control notices never
+do) and keeping the active turn whole. If that active turn alone would exceed the hard window, it
+is left whole with one cannot-fit log. With **tool-result collapse** on (`/balancer collapse on|off`,
+which requires active-turn trim), removed tool-result payloads are first written atomically to
+recoverable per-session temp files under the OS temp directory (owner-only modes, 7-day retention)
+and the outgoing request keeps the assistant call, call id and tool-result envelope with a compact
+stub naming the file path and payload metadata; only `role:"tool"` results are collapsed, write
+failures leave the payload whole, and normal user-boundary cuts never collapse or create files.
+Both switches default off, are ignored in compact mode, and are shown in the panel, TUI, commands and
+RPC. A replayed continuation applies saved stubs and only collapses newly appended results when the
+request again exceeds the recorded threshold or hard window.
+
 When the stored or in-memory session rows are stale or empty, the context hook resolves the current
 request's model family from the live catalog and uses that family's published route windows, rather
 than giving up and sending the whole conversation. The published window is the conservative cap: a
@@ -462,7 +484,8 @@ shows against the model's limit, and sums input, output, reasoning, and both cac
 the balancer never routed is never compacted, and a compaction already in flight is never doubled: the
 guard re-arms only once the conversation is back under the threshold, or a failed compaction is
 retried. The limits and the buffer are stored in the plugin's `settings` table (`context_limit`,
-`model_limit:<row>`, `context_buffer`, `context_buffer_enforce`, `context_mode`, `context_keep`); a
+`model_limit:<row>`, `context_buffer`, `context_buffer_enforce`, `context_mode`, `context_keep`,
+`context_active_trim`, `context_collapse_tool_results`); a
 bare number an earlier version left under the old names is read as the share it then meant.
 
 There is no `compaction.buffer` any more: if you have one in your config, the balancer ignores it and
@@ -572,6 +595,8 @@ well, with its reason, so a cut-off in the conversation is always explained here
 /balancer buffer <always|necessary>   when the buffer applies
 /balancer mode compact|rolling|trim   context mode
 /balancer keep <value|default>        rolling-only keep: size or share; default 15k
+/balancer midturn on | off            prune inside a tool or assistant turn (rolling/trim)
+/balancer collapse on | off           save removed tool-result payloads to temp files (needs midturn)
 /balancer unknown auto|largest|smallest|manual|custom|<value>|default
                                       unpublished-window rule: dynamic consensus, largest/smallest published, or one custom size
 /balancer check on [length] | off | <length> | default

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
+	readActiveTurnTrim,
 	readBuffer,
 	readBufferEnforcement,
 	readBufferSpec,
@@ -9,6 +10,7 @@ import {
 	readContextMode,
 	readLimit,
 	readModelLimit,
+	readToolResultCollapse,
 	readUnknownWindowMode,
 	readUnknownWindowSize,
 	readUnknownWindowTokens,
@@ -18,6 +20,7 @@ import { getRebalanceAuto, readRebalance } from "../core/rebalance";
 import { migrate } from "../core/schema";
 import { clearLog, readLog } from "../server/log";
 import {
+	writeActiveTurnTrim,
 	writeBalancing,
 	writeBufferEnforcement,
 	writeCheckEvery,
@@ -29,6 +32,7 @@ import {
 	writeModelLimit,
 	writeRebalance,
 	writeRebalanceAuto,
+	writeToolResultCollapse,
 	writeUnknownWindowMode,
 	writeUnknownWindowSize,
 } from "../server/settings";
@@ -308,5 +312,85 @@ describe("setting writes", () => {
 		});
 		expect(readUnknownWindowSize(db)).toBeUndefined();
 		expect(readUnknownWindowTokens(db)).toBeUndefined();
+	});
+
+	test("active-turn trim writes and logs", () => {
+		const db = freshDb();
+		expect(writeActiveTurnTrim(db, true)).toEqual({
+			message: "Active-turn trimming is on.",
+			ok: true,
+		});
+		expect(readActiveTurnTrim(db)).toBe(true);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "active-turn trimming on",
+		});
+
+		expect(writeActiveTurnTrim(db, false)).toEqual({
+			message: "Active-turn trimming is off.",
+			ok: true,
+		});
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "active-turn trimming off; tool-result collapse off (needs active-turn trim)",
+		});
+	});
+
+	test("tool-result collapse cannot be enabled without active-turn trim", () => {
+		const db = freshDb();
+		const before = readLog().length;
+		const result = writeToolResultCollapse(db, true);
+		expect(result.ok).toBe(false);
+		expect(result.message).toContain("active-turn trim");
+		expect(readToolResultCollapse(db)).toBe(false);
+		expect(readLog()).toHaveLength(before);
+	});
+
+	test("tool-result collapse writes and logs once its parent is on", () => {
+		const db = freshDb();
+		writeActiveTurnTrim(db, true);
+		expect(writeToolResultCollapse(db, true)).toEqual({
+			message: "Tool-result collapse is on.",
+			ok: true,
+		});
+		expect(readToolResultCollapse(db)).toBe(true);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "tool-result collapse on",
+		});
+
+		expect(writeToolResultCollapse(db, false)).toEqual({
+			message: "Tool-result collapse is off.",
+			ok: true,
+		});
+		expect(readToolResultCollapse(db)).toBe(false);
+		expect(readLog().at(-1)).toMatchObject({
+			kind: "config",
+			text: "tool-result collapse off",
+		});
+	});
+
+	test("turning active-turn trim off also turns collapse off", () => {
+		const db = freshDb();
+		writeActiveTurnTrim(db, true);
+		writeToolResultCollapse(db, true);
+		expect(readToolResultCollapse(db)).toBe(true);
+		const before = readLog().length;
+		writeActiveTurnTrim(db, false);
+		expect(readActiveTurnTrim(db)).toBe(false);
+		expect(readToolResultCollapse(db)).toBe(false);
+		// Even if the raw row were still set, the effective read would be off.
+		expect(
+			db
+				.query<{ value: string }, []>(
+					"SELECT value FROM settings WHERE key = 'context_collapse_tool_results'",
+				)
+				.get()?.value,
+		).toBe("0");
+		expect(readLog()).toHaveLength(before + 1);
+		expect(readLog().at(-1)?.text).toBe(
+			"active-turn trimming off; tool-result collapse off (needs active-turn trim)",
+		);
 	});
 });

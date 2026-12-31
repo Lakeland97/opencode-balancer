@@ -7,12 +7,7 @@ import {
 	moveTarget,
 	moveTargetTo,
 	resolveTargetIndex,
-	sameWire,
 	saveChain,
-	WIRE_FAMILIES,
-	wireFamilyOf,
-	wireGroupTag,
-	wireLabelTag,
 } from "../core/chains";
 import { readModelLimit } from "../core/context";
 import {
@@ -29,11 +24,9 @@ import {
 	sortRoutes,
 } from "./connectors";
 import { modelUnavailable } from "./model-availability";
-import { servedFor } from "./route-memory";
+import { servedEntries } from "./route-memory";
 import { enabledAccounts } from "./selection";
 import { usePinFor } from "./use-pin";
-
-export { sameWire, WIRE_FAMILIES, wireFamilyOf, wireGroupTag, wireLabelTag };
 
 const DEFAULT_CHAIN_PACKAGE = "@opencode/ai/providers/openai-compatible";
 
@@ -58,7 +51,8 @@ export type RoutableCandidate = {
  * catalog's family routes for that provider. Declared host rows come first;
  * catalog routes then fill in what the host did not list (remote catalogue
  * entries, providers with no declared models). Deduplicated by model id and
- * wire package, and only rows with a usable base URL are routable.
+ * package (one id can be offered on more than one wire), and only rows with a
+ * usable base URL are routable.
  */
 export async function routableModelsFor(
 	ctx: Context,
@@ -193,6 +187,7 @@ export function rowTargets(db: Database, family: ModelFamily): ChainTarget[] {
 	return ownedTargets(db, family).map((route) => ({
 		baseURL: route.baseURL,
 		modelID: route.modelID,
+		package: route.package,
 		providerID: route.providerID,
 	}));
 }
@@ -220,9 +215,8 @@ function store(
  * on that provider when it publishes one; otherwise the closest name it routes
  * (which is how a free spelling or a re-tagged build is found).
  *
- * The wire format is still checked: a request shaped for one package cannot be
- * sent to a provider speaking another, so a mismatch is reported rather than
- * quietly stored and failed.
+ * Any package is eligible: the dispatcher encodes each target with its own
+ * package, so a row holding several protocols is supported rather than refused.
  */
 export async function adoptTarget(
 	ctx: Context,
@@ -230,12 +224,10 @@ export async function adoptTarget(
 	family: ModelFamily,
 	providerID: string,
 ): Promise<ActionResult & { adopted?: boolean }> {
-	const candidates = (await routableModelsFor(ctx, db, providerID)).filter(
-		(model) => sameWire(model.package, family.package),
-	);
+	const candidates = await routableModelsFor(ctx, db, providerID);
 	if (candidates.length === 0) {
 		return {
-			message: `${providerID} has no ${family.package} model to send ${family.key} to.`,
+			message: `${providerID} has no routable model to send ${family.key} to.`,
 			ok: false,
 		};
 	}
@@ -283,6 +275,7 @@ export async function adoptTarget(
 		{
 			baseURL: record.baseURL.replace(/\/+$/, ""),
 			modelID: record.modelID,
+			package: record.package,
 			providerID,
 		},
 	]);
@@ -303,9 +296,8 @@ export async function adoptTarget(
  * once. A different model on the same provider is added here rather than
  * requiring a new row.
  *
- * The wire format is still checked. Routing rewrites the body's `model` field
- * and nothing else, so a request shaped for one package must not reach a
- * provider speaking another.
+ * Any package is accepted. The target stores its own package, and routing hands
+ * that package's model to the dispatcher, so a hop may speak another protocol.
  */
 export async function addTarget(
 	ctx: Context,
@@ -345,18 +337,12 @@ export async function addTarget(
 			ok: false,
 		};
 	}
-	if (!sameWire(record.package, family.package)) {
-		return {
-			message: `${providerID}'s ${record.modelID} speaks ${record.package}, but this row speaks ${family.package}.`,
-			ok: false,
-		};
-	}
-
 	store(db, family, [
 		...current,
 		{
 			baseURL: record.baseURL.replace(/\/+$/, ""),
 			modelID: record.modelID,
+			package: record.package,
 			providerID,
 		},
 	]);
@@ -425,6 +411,7 @@ export async function createChain(
 			{
 				baseURL: record.baseURL.replace(/\/+$/, ""),
 				modelID: record.modelID,
+				package: record.package,
 				providerID,
 			},
 		],
@@ -609,7 +596,7 @@ function resolvedTarget(db: Database, target: FamilyRoute) {
 function targetState(
 	db: Database,
 	target: FamilyRoute,
-	served: { modelID: string; providerID: string } | undefined,
+	served: ReadonlyArray<{ modelID: string; providerID: string }>,
 	/** The target the user's pick heads for this row, if any. */
 	pick?: { modelID: string; providerID: string },
 ): string {
@@ -634,16 +621,20 @@ function targetState(
 	);
 	if (!canServe) return "unavailable";
 
-	// "In use" is the target this row itself last served with. The most recently
-	// used credential is global, so a row could otherwise claim a provider that
-	// had served another model while this row was elsewhere. A repeated provider
-	// is distinguished by model: either the configured id or the resolved free
+	// "In use" is any target this row is serving right now. Two sessions on the
+	// same row can be served by different providers at once, so every live note
+	// is checked rather than only the newest one. The most recently used
+	// credential is global, so a row could otherwise claim a provider that had
+	// served another model while this row was elsewhere. A repeated provider is
+	// distinguished by model: either the configured id or the resolved free
 	// spelling matches. A row with no note of its own has not served since the
 	// plugin started, which is better than pointing at whoever answered last.
 	const resolved = resolvedTarget(db, target);
-	const inUse =
-		served?.providerID === target.providerID &&
-		(served.modelID === target.modelID || served.modelID === resolved.id);
+	const inUse = served.some(
+		(entry) =>
+			entry.providerID === target.providerID &&
+			(entry.modelID === target.modelID || entry.modelID === resolved.id),
+	);
 
 	// The provider list says `limited` for as long as a park is recorded, because
 	// a park is cleared by the next attempt rather than by its own expiry. A row
@@ -709,8 +700,17 @@ export async function listChainRows(
 	// Read once per listing: the pick heads the first target of that provider, so
 	// the panel cannot disagree with itself row by row.
 	const pickedProvider = usePinFor(db)?.providerID;
+	const servedByFamily = new Map<
+		string,
+		Array<{ modelID: string; providerID: string }>
+	>();
+	for (const entry of servedEntries(db)) {
+		const entries = servedByFamily.get(entry.familyKey);
+		if (entries) entries.push(entry);
+		else servedByFamily.set(entry.familyKey, [entry]);
+	}
 	return catalog.families.map((family) => {
-		const served = servedFor(db, family.key);
+		const served = servedByFamily.get(family.key) ?? [];
 		const targets = resolveChain(db, family);
 		const pendingTarget = pickedProvider
 			? targets.find((target) => target.providerID === pickedProvider)

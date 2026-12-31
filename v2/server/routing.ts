@@ -106,6 +106,9 @@ function freeVariantOf(route: FamilyRoute): FamilyRoute | undefined {
 		modelID: variant.modelID,
 		name: variant.name ?? variant.modelID,
 		output: variant.output,
+		// A free spelling may be published on a different package than the
+		// paid route; the dispatcher must encode with the one it is sent to.
+		package: variant.package,
 	};
 }
 

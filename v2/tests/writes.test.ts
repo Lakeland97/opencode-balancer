@@ -503,6 +503,48 @@ describe("use toggle", () => {
 		expect(usePinFor(db)).toMatchObject({ alias: "a", providerID: "p1" });
 	});
 
+	test("authority adopts a row whose model speaks another package", async () => {
+		const db = freshDb();
+		saveAccount(db, "p2", "a", { key: "k3", type: "api" as const });
+		const otherPackage = "@opencode/ai/providers/anthropic-compatible";
+		const otherCtx = {
+			model: {
+				list: async () => ({
+					data: [{ ...offered("p2"), package: otherPackage }],
+				}),
+			},
+			provider: {
+				list: async () => ({
+					data: [{ id: "p2", name: "Provider Two" }],
+				}),
+			},
+		} as never;
+		saveChain(db, {
+			familyKey: "deepseek-v4.1-flash",
+			label: "DeepSeek V4.1 Flash",
+			package: PACKAGE,
+			targets: [
+				{
+					baseURL: "https://p1.invalid/v1",
+					modelID: "deepseek-v4.1-flash",
+					package: PACKAGE,
+					providerID: "p1",
+				},
+			],
+		});
+
+		const use = await writeUseWithAuthority(otherCtx, db, {
+			alias: "a",
+			providerID: "p2",
+		});
+		expect(use.ok).toBe(true);
+		const stored = getStoredChain(db, "deepseek-v4.1-flash");
+		expect(stored?.targets.map((target) => target.providerID)).toContain("p2");
+		expect(
+			stored?.targets.find((target) => target.providerID === "p2")?.package,
+		).toBe(otherPackage);
+	});
+
 	test("authority reports cleared when no row holds the provider", async () => {
 		const db = freshDb();
 		saveAccount(db, "p2", "a", { key: "k3", type: "api" as const });
@@ -521,7 +563,7 @@ describe("use toggle", () => {
 			}),
 		).toEqual({
 			message:
-				"p2/a cannot be pending: p2 has no @opencode/ai/providers/openai-compatible model to send deepseek-v4.1-flash to.",
+				"p2/a cannot be pending: p2 has no routable model to send deepseek-v4.1-flash to.",
 			ok: true,
 			pending: false,
 		});

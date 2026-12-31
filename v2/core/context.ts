@@ -61,6 +61,13 @@ const bufferEnforceKey = "context_buffer_enforce";
 const contextModeKey = "context_mode";
 /** How many tokens the rolling window keeps, as the user typed it. */
 const contextKeepKey = "context_keep";
+/** Whether rolling/trim may prune on tool/assistant continuation requests. */
+const activeTurnTrimKey = "context_active_trim";
+/**
+ * Whether removed tool-result payloads are saved to temp files and replaced by
+ * a stub. Only effective while `activeTurnTrimKey` is on.
+ */
+const toolResultCollapseKey = "context_collapse_tool_results";
 /** The rolling keep when the user has not set one. */
 export const CONTEXT_KEEP_DEFAULT = 15_000;
 /**
@@ -374,6 +381,28 @@ export function readContextKeepTokens(
 /** An empty value restores the default. Callers validate before storing. */
 export function setContextKeep(db: Database, value: string): void {
 	writeText(db, contextKeepKey, value);
+}
+
+/** Whether active-turn trimming is on; absent means off. */
+export function readActiveTurnTrim(db: Database): boolean {
+	return readText(db, activeTurnTrimKey) === "1";
+}
+
+export function setActiveTurnTrim(db: Database, enabled: boolean): void {
+	writeText(db, activeTurnTrimKey, enabled ? "1" : "0");
+}
+
+/**
+ * Whether removed tool-result payloads should collapse to stub files. The
+ * dependent switch can never act while active-turn trimming is off, even if
+ * its stored row still says "1".
+ */
+export function readToolResultCollapse(db: Database): boolean {
+	return readActiveTurnTrim(db) && readText(db, toolResultCollapseKey) === "1";
+}
+
+export function setToolResultCollapse(db: Database, enabled: boolean): void {
+	writeText(db, toolResultCollapseKey, enabled ? "1" : "0");
 }
 
 /**

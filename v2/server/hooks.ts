@@ -31,6 +31,12 @@ import {
 	type ModelFamily,
 	resolveChain,
 } from "./connectors";
+import { createDispatchToken } from "./dispatch";
+import {
+	DISPATCH_HEADER,
+	DISPATCH_KIND_HEADER,
+	dispatchRegistered,
+} from "./dispatch-spec";
 import { recordLog } from "./log";
 import { modelUnavailable, noteModelUnavailable } from "./model-availability";
 import { type ScanResult, scanLimitedCredentials } from "./probe";
@@ -62,6 +68,7 @@ import {
 	noteSessionTokens,
 	readCheckSince,
 	servedFor,
+	servedForSession,
 	sessionRows,
 	sessionTokens,
 	writeCheckSince,
@@ -101,6 +108,14 @@ type Tracked = {
 	providerID: string;
 	alias: string;
 	at: number;
+	/**
+	 * Whether this entry was routed by the dispatch provider.
+	 *
+	 * A dispatch request already carries the target URL/model/auth, so the HTTP
+	 * hook must not rewrite it again, and the response hook must not synthesize
+	 * a source-protocol failover response: the dispatcher owns the retry.
+	 */
+	dispatch?: boolean;
 	/** The row the call routed, and the window the connector that took it holds. */
 	familyKey?: string;
 	/** The connector's own id for the model, once a free variant has been swapped in. */
@@ -108,6 +123,17 @@ type Tracked = {
 	context?: number;
 	/** Where the window the route used came from. */
 	contextSource?: ContextSource;
+	/**
+	 * A parked/last-chance attempt must not clear the park or claim the row is
+	 * working until a successful answer. Kept on the tracked slot so the HTTP
+	 * and response hooks agree with the model-request binding.
+	 */
+	deferred?: boolean;
+	/**
+	 * Auxiliary title/generate calls are tracked only so a refusal is charged to
+	 * the credential they used; they never update the conversation's serving note.
+	 */
+	side?: boolean;
 };
 
 // The response hook receives the same Request instance the request hook saw.
@@ -175,14 +201,19 @@ function isRoutedSlot(key: string) {
 	return key.split(":")[1] === ROUTED;
 }
 
-function track(sessionID: string, tracked: Tracked, familyKey?: string) {
+function track(
+	sessionID: string,
+	tracked: Tracked,
+	familyKey?: string,
+	options: { pin?: boolean } = {},
+) {
 	bySession.set(sessionKey(sessionID, tracked.providerID), tracked);
 	if (familyKey) {
 		// The balance is the client's: the pin is shared by every session of the
 		// row, while the slot under this session's key stays behind for charging
 		// this session's own request to the credential it used.
 		bySession.set(modelKey(sessionID, familyKey), tracked);
-		pinnedByRow.set(familyKey, tracked);
+		if (options.pin !== false) pinnedByRow.set(familyKey, tracked);
 	}
 	// Kept for any lookup that cannot name the row: a failure reported without a
 	// model id still has to be charged to the credential that was in use.
@@ -196,7 +227,11 @@ function track(sessionID: string, tracked: Tracked, familyKey?: string) {
  * there turns one failure into errors from several providers, and the retry
  * hook can only charge the last one it sees.
  */
-type BoundRoute = { readonly at: number; readonly route: ChosenRoute };
+type BoundRoute = {
+	readonly at: number;
+	readonly deferred?: boolean;
+	readonly route: ChosenRoute;
+};
 const boundRoutes = new Map<string, BoundRoute>();
 const PRIMARY_KIND = "primary";
 // A bound route belongs to one in-flight model request, and a slow model can
@@ -217,11 +252,21 @@ function boundKey(sessionID: string, familyKey: string, kind: string) {
 	return `${sessionID}\u0000${familyKey}\u0000${kind}`;
 }
 
-function boundRoute(sessionID: string, familyKey: string, kind: string) {
+function boundEntry(sessionID: string, familyKey: string, kind: string) {
 	const value = boundRoutes.get(boundKey(sessionID, familyKey, kind));
-	return value && now() - value.at <= BOUND_ROUTE_TTL_MS
-		? value.route
-		: undefined;
+	return value && now() - value.at <= BOUND_ROUTE_TTL_MS ? value : undefined;
+}
+
+function boundRoute(sessionID: string, familyKey: string, kind: string) {
+	return boundEntry(sessionID, familyKey, kind)?.route;
+}
+
+function boundRouteDeferred(
+	sessionID: string,
+	familyKey: string,
+	kind: string,
+) {
+	return boundEntry(sessionID, familyKey, kind)?.deferred === true;
 }
 
 function bindRoute(
@@ -229,6 +274,7 @@ function bindRoute(
 	familyKey: string,
 	kind: string,
 	route: ChosenRoute,
+	deferred = false,
 ) {
 	if (boundRoutes.size >= BOUND_ROUTE_SWEEP_AT) {
 		const cutoff = now() - BOUND_ROUTE_TTL_MS;
@@ -238,6 +284,7 @@ function bindRoute(
 	}
 	boundRoutes.set(boundKey(sessionID, familyKey, kind), {
 		at: now(),
+		...(deferred ? { deferred: true } : {}),
 		route,
 	});
 }
@@ -314,7 +361,7 @@ export function wireTrimFor(input: {
 	db: Database;
 	familyKey: string;
 	kind: string;
-	route: ChosenRoute;
+	route: { context?: number; modelID: string; package?: string };
 	sessionID: string;
 }): { budget: number; reason: "threshold" | "window" } | undefined {
 	const window =
@@ -341,6 +388,102 @@ export function wireTrimFor(input: {
 		return { budget: window, reason: "window" };
 	}
 	return undefined;
+}
+
+function trimConversationBody(input: {
+	body: Record<string, unknown>;
+	family: ModelFamily;
+	route: { modelID: string; package?: string; providerID: string };
+	trim: { budget: number; reason: "threshold" | "window" };
+}): boolean {
+	const fitted = trimOldestTurns(input.body, input.trim.budget);
+	if (!fitted) return false;
+	input.body.messages = fitted.messages;
+	if (input.trim.reason === "window") {
+		recordLog(
+			"compact",
+			`${input.family.key}: emergency dropped ${fitted.dropped} older messages to fit ${input.route.providerID}/${input.route.modelID} (${formatTokens(input.trim.budget)} window)`,
+		);
+	} else {
+		recordLog(
+			"compact",
+			`${input.family.key}: dropped ${fitted.dropped} older messages to fit ${input.route.providerID}/${input.route.modelID} (${formatTokens(input.trim.budget)} window)`,
+		);
+	}
+	return true;
+}
+
+/**
+ * Trim a target-shaped JSON body in place for the dispatch path.
+ *
+ * The target route has already encoded the body; compact mode's threshold and
+ * a rolling/trim compaction's hard-window cut apply to that target body without
+ * retargeting the URL/model or re-signing the target credential.
+ */
+async function trimWireRequest(input: {
+	request: Request;
+	trim: { budget: number; reason: "threshold" | "window" };
+	family: ModelFamily;
+	route: { modelID: string; package?: string; providerID: string };
+}): Promise<Request> {
+	const contentType = input.request.headers.get("content-type") ?? "";
+	if (!contentType.includes("application/json")) return input.request;
+	let body: unknown;
+	try {
+		body = JSON.parse(await input.request.clone().text());
+	} catch {
+		return input.request;
+	}
+	if (!body || typeof body !== "object" || Array.isArray(body)) {
+		return input.request;
+	}
+	if (
+		!trimConversationBody({
+			body: body as Record<string, unknown>,
+			family: input.family,
+			route: input.route,
+			trim: input.trim,
+		})
+	) {
+		return input.request;
+	}
+	return new Request(input.request.url, {
+		body: JSON.stringify(body),
+		headers: input.request.headers,
+		method: input.request.method,
+	});
+}
+
+/**
+ * The target route a dispatch HTTP request is actually bound for: the URL names
+ * the target host, which survives a failover hop; the tracked slot and bound
+ * route are fallbacks for tests or alias-based request shapes.
+ */
+function routeForDispatch(input: {
+	db: Database;
+	family: ModelFamily;
+	kind: string;
+	request: Request;
+	sessionID: string;
+	tracked: Tracked;
+}):
+	| { context?: number; modelID: string; package?: string; providerID: string }
+	| undefined {
+	const routes = resolveChain(input.db, input.family);
+	const url = input.request.url;
+	const byUrl = routes.find((route) => {
+		const base = route.baseURL.replace(/\/+$/, "");
+		return base.length > 0 && url.startsWith(base);
+	});
+	if (byUrl) return byUrl;
+	const bound = boundRoute(input.sessionID, input.family.key, input.kind);
+	if (bound) return bound;
+	const modelID = input.tracked.modelID;
+	return routes.find(
+		(route) =>
+			route.providerID === input.tracked.providerID &&
+			(modelID === undefined || route.modelID === modelID),
+	);
 }
 
 async function prepareRoutedRequest(input: {
@@ -382,20 +525,7 @@ async function prepareRoutedRequest(input: {
 		// hook owns that cut, and a same-turn continuation replays the cut it
 		// recorded while an uncut continuation still defers unchanged.
 		if (!trim) return;
-		const fitted = trimOldestTurns(body, trim.budget);
-		if (!fitted) return;
-		body.messages = fitted.messages;
-		if (trim.reason === "window") {
-			recordLog(
-				"compact",
-				`${family.key}: emergency dropped ${fitted.dropped} older messages to fit ${route.providerID}/${route.modelID} (${formatTokens(trim.budget)} window)`,
-			);
-		} else {
-			recordLog(
-				"compact",
-				`${family.key}: dropped ${fitted.dropped} older messages to fit ${route.providerID}/${route.modelID} (${formatTokens(trim.budget)} window)`,
-			);
-		}
+		trimConversationBody({ body, family, route, trim });
 	});
 	const headers = new Headers(request.headers);
 	applyAuthToHeaders(headers, route.account.auth);
@@ -455,6 +585,7 @@ async function failoverResponse(input: {
 		input;
 	if (!getBalancingEnabled(db)) return undefined;
 	const minContext = routeMinContext(db, sessionID);
+	const originalDeferred = boundRouteDeferred(sessionID, family.key, kind);
 
 	// A walk that ends with nothing to show must leave the row where it was: the
 	// session is about to be told about the original refusal, and a title call or
@@ -470,14 +601,14 @@ async function failoverResponse(input: {
 		model: bySession.get(modelKey(sessionID, family.key)),
 		provider: bySession.get(sessionKey(sessionID, original.providerID)),
 		routed: bySession.get(sessionKey(sessionID, ROUTED)),
-		served: servedFor(db, family.key),
+		served: servedForSession(db, family.key, sessionID),
 	};
 	const restore = (key: string, value: Tracked | undefined) => {
 		if (value) bySession.set(key, value);
 		else bySession.delete(key);
 	};
 	const abandon = () => {
-		bindRoute(sessionID, family.key, kind, original);
+		bindRoute(sessionID, family.key, kind, original, originalDeferred);
 		restore(modelKey(sessionID, family.key), before.model);
 		restore(sessionKey(sessionID, ROUTED), before.routed);
 		restore(sessionKey(sessionID, original.providerID), before.provider);
@@ -486,8 +617,12 @@ async function failoverResponse(input: {
 		// refusal the session is about to read — and stops claiming to be working
 		// on a request that has already finished.
 		if (before.served) {
-			noteServed(db, family.key, { ...before.served, working: false });
-		} else forgetServed(db, family.key);
+			noteServed(db, family.key, {
+				...before.served,
+				sessionID,
+				working: false,
+			});
+		} else forgetServed(db, family.key, sessionID);
 		return undefined;
 	};
 
@@ -525,10 +660,15 @@ async function failoverResponse(input: {
 
 			pending.failures += 1;
 			const applied = mapVariant(pending.variant, route.variants ?? [])?.id;
+			// A parked route is a last-chance attempt: keep its park and idle
+			// marker until a real answer clears them.
+			const deferredRoute =
+				route.account.rateLimitedUntil != null &&
+				route.account.rateLimitedUntil > now();
 			// Bound before the send, so a failure reported for this attempt — by
 			// the host, if it ever sees one — is charged to the target that
 			// actually answered it.
-			bindRoute(sessionID, family.key, kind, route);
+			bindRoute(sessionID, family.key, kind, route, deferredRoute);
 			announceRoute({
 				db,
 				key: family.key,
@@ -536,23 +676,25 @@ async function failoverResponse(input: {
 				next: { alias: route.account.alias, providerID: route.providerID },
 				reason: `retrying after ${reported.slice(0, 60)}`,
 			});
-			if (!pending.side) {
+			if (!pending.side && !deferredRoute) {
 				noteServed(db, family.key, {
 					agent,
 					alias: route.account.alias,
 					applied,
 					modelID: route.modelID,
 					providerID: route.providerID,
+					sessionID,
 					variant: pending.variant,
 					working: true,
 				});
+				markAccountUsed(db, route.providerID, route.account.alias);
 			}
-			markAccountUsed(db, route.providerID, route.account.alias);
-			const tracked = {
+			const tracked: Tracked = {
 				alias: route.account.alias,
 				at: now(),
 				context: route.context,
 				contextSource: route.contextSource,
+				...(deferredRoute ? { deferred: true } : {}),
 				familyKey: family.key,
 				modelID: route.modelID,
 				providerID: route.providerID,
@@ -638,6 +780,19 @@ async function failoverResponse(input: {
 				// The winning route is the row's new sticky pin and the target the
 				// conversation is now measured against; side calls leave both alone.
 				if (!pending.side) {
+					if (deferredRoute) {
+						noteServed(db, family.key, {
+							agent,
+							alias: route.account.alias,
+							applied,
+							modelID: route.modelID,
+							providerID: route.providerID,
+							sessionID,
+							variant: pending.variant,
+							working: false,
+						});
+						markAccountUsed(db, route.providerID, route.account.alias);
+					}
 					track(sessionID, tracked, family.key);
 					if (!AUXILIARY_KINDS.has(String(kind))) {
 						recordTarget(db, sessionID, {
@@ -659,7 +814,7 @@ async function failoverResponse(input: {
 			// A refusal the conversation caused, or one every target would repeat,
 			// is not this account's: the session gets it rather than another walk.
 			if (!isRetryableFailure({ status: response.status })) {
-				bindRoute(sessionID, family.key, kind, original);
+				bindRoute(sessionID, family.key, kind, original, originalDeferred);
 				return response;
 			}
 
@@ -1593,6 +1748,17 @@ async function familyFor(
  * first. A side call never comes here: it must not report the account as in use
  * (which clears its park) or replace the target a failure is charged to.
  */
+function dispatchServing(
+	event: { agent?: unknown; model: { variant?: string } },
+	route: ChosenRoute,
+): { agent?: string; applied?: string; variant?: string } {
+	return {
+		agent: event.agent === undefined ? undefined : String(event.agent),
+		applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
+		variant: event.model.variant,
+	};
+}
+
 function servedOn(
 	db: Database,
 	event: {
@@ -1603,36 +1769,40 @@ function servedOn(
 	},
 	family: ModelFamily,
 	route: ChosenRoute,
+	options: { deferUse?: boolean } = {},
 ) {
-	noteServed(db, family.key, {
-		agent: String(event.agent),
-		alias: route.account.alias,
-		// The level the connector is actually asked for. `route.variants` is
-		// this target's own ladder, so a row asking for `max` on a connector
-		// that tops out at `high` reports `high`, which is what is running.
-		applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
-		modelID: route.modelID,
-		providerID: route.providerID,
-		variant: event.model.variant,
-		// The request is on its way; the answer clears this. It is what lets the
-		// panel say a row is working rather than counting how long ago it last
-		// answered, which for a slow model is the whole of the wait.
-		working: true,
-	});
-	markAccountUsed(db, route.providerID, route.account.alias);
-	track(
-		event.sessionID,
-		{
+	const deferred = options.deferUse === true;
+	if (!deferred) {
+		noteServed(db, family.key, {
+			agent: String(event.agent),
 			alias: route.account.alias,
-			at: now(),
-			context: route.context,
-			contextSource: route.contextSource,
-			familyKey: family.key,
+			// The level the connector is actually asked for. `route.variants` is
+			// this target's own ladder, so a row asking for `max` on a connector
+			// that tops out at `high` reports `high`, which is what is running.
+			applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
 			modelID: route.modelID,
 			providerID: route.providerID,
-		},
-		family.key,
-	);
+			sessionID: event.sessionID,
+			variant: event.model.variant,
+			// The request is on its way; the answer clears this. It is what lets the
+			// panel say a row is working rather than counting how long ago it last
+			// answered, which for a slow model is the whole of the wait.
+			working: true,
+		});
+		markAccountUsed(db, route.providerID, route.account.alias);
+	}
+	const tracked: Tracked = {
+		alias: route.account.alias,
+		at: now(),
+		context: route.context,
+		contextSource: route.contextSource,
+		...(deferred ? { deferred: true } : {}),
+		...(dispatchRegistered() ? { dispatch: true } : {}),
+		familyKey: family.key,
+		modelID: route.modelID,
+		providerID: route.providerID,
+	};
+	track(event.sessionID, tracked, family.key, { pin: !deferred });
 	// Recorded here as well as in the request hook, which covers the same call:
 	// either hook alone has to leave the watcher with the right row, and writing
 	// the same target twice is not a change.
@@ -1703,18 +1873,53 @@ export async function registerHooks({
 				return;
 			}
 			// The last chance is a route, not a failure to be explained: it is
-			// recorded like any other so the panel names who actually served.
-			bindRoute(event.sessionID, family.key, kind, lastChance);
-			event.baseURL = lastChance.baseURL;
-			const fallbackHeaders = new Headers(event.headers);
-			applyAuthToHeaders(fallbackHeaders, lastChance.account.auth);
-			event.headers = Object.fromEntries(fallbackHeaders);
+			// recorded like any other so the panel names who actually served. The
+			// URL is not moved here any more: the dispatch provider builds the
+			// target request, and this hook only names which target that is.
+			bindRoute(event.sessionID, family.key, kind, lastChance, true);
+			const dispatchTarget = dispatchRegistered();
+			if (dispatchTarget) {
+				const request = (event as { request?: Request }).request;
+				if (side && request) {
+					byRequest.set(request, {
+						alias: lastChance.account.alias,
+						at: now(),
+						context: lastChance.context,
+						contextSource: lastChance.contextSource,
+						dispatch: true,
+						modelID: lastChance.modelID,
+						providerID: lastChance.providerID,
+						side: true,
+					});
+				}
+				const fallbackHeaders = new Headers(event.headers);
+				fallbackHeaders.set(
+					DISPATCH_HEADER,
+					createDispatchToken({
+						familyKey: family.key,
+						kind,
+						route: lastChance,
+						sessionID: event.sessionID,
+						side,
+						...dispatchServing(event, lastChance),
+					}),
+				);
+				fallbackHeaders.set(DISPATCH_KIND_HEADER, kind);
+				event.headers = Object.fromEntries(fallbackHeaders);
+			} else {
+				// No dispatcher installed (a bare hook harness): keep the old
+				// URL-rewriting path so the row still reaches the provider.
+				event.baseURL = lastChance.baseURL;
+				const fallbackHeaders = new Headers(event.headers);
+				applyAuthToHeaders(fallbackHeaders, lastChance.account.auth);
+				event.headers = Object.fromEntries(fallbackHeaders);
+			}
 			recordLog(
 				"route",
 				`${family.key}: nothing healthy; sending to ${lastChance.providerID}/${lastChance.account.alias} anyway`,
 			);
 			if (!side) {
-				servedOn(db, event, family, lastChance);
+				servedOn(db, event, family, lastChance, { deferUse: true });
 				if (familyHoldsPin(db, family)) {
 					consumeUsePin(
 						db,
@@ -1726,15 +1931,55 @@ export async function registerHooks({
 			return;
 		}
 		const route = chosen.route;
-		bindRoute(event.sessionID, family.key, kind, route);
+		const deferredUse = chosen.parkedFallback;
+		bindRoute(event.sessionID, family.key, kind, route, deferredUse);
 
-		event.baseURL = route.baseURL;
-		const headers = new Headers(event.headers);
-		applyAuthToHeaders(headers, route.account.auth);
-		event.headers = Object.fromEntries(headers);
+		// The host keeps this model pointed at the Balancer stub; the dispatch
+		// provider resolves the target from this short-lived token and owns the
+		// URL, model, package, and credential from there.
+		const dispatchTarget = dispatchRegistered();
+		if (dispatchTarget) {
+			// The host keeps this model pointed at the Balancer stub; the dispatch
+			// provider resolves the target from this short-lived token and owns the
+			// URL, model, package, and credential from there.
+			const headers = new Headers(event.headers);
+			headers.set(
+				DISPATCH_HEADER,
+				createDispatchToken({
+					familyKey: family.key,
+					kind,
+					route,
+					sessionID: event.sessionID,
+					side,
+					...dispatchServing(event, route),
+				}),
+			);
+			headers.set(DISPATCH_KIND_HEADER, kind);
+			event.headers = Object.fromEntries(headers);
+			// A side call keeps its own request identity for the HTTP hook,
+			// without replacing the conversation's target the way `servedOn` does.
+			const request = (event as { request?: Request }).request;
+			if (side && request) {
+				byRequest.set(request, {
+					alias: route.account.alias,
+					at: now(),
+					context: route.context,
+					contextSource: route.contextSource,
+					dispatch: true,
+					modelID: route.modelID,
+					providerID: route.providerID,
+					side: true,
+				});
+			}
+		} else {
+			event.baseURL = route.baseURL;
+			const headers = new Headers(event.headers);
+			applyAuthToHeaders(headers, route.account.auth);
+			event.headers = Object.fromEntries(headers);
+		}
 
 		if (!side) {
-			servedOn(db, event, family, route);
+			servedOn(db, event, family, route, { deferUse: deferredUse });
 			if (familyHoldsPin(db, family)) {
 				consumeUsePin(
 					db,
@@ -1767,6 +2012,62 @@ export async function registerHooks({
 
 			const kind = String(event.kind);
 			const side = SIDE_KINDS.has(kind);
+			// The dispatch provider already built the target request: it carries
+			// the target URL, model, body, and credential. Retargeting it here
+			// would send one provider's body to another, so only measurement and
+			// leftover bookkeeping happen in this branch.
+			const dispatch = lookupTracked({
+				familyKey: family.key,
+				providerID,
+				request: event.request,
+				sessionID: event.sessionID,
+			});
+			if (dispatch?.dispatch) {
+				event.request.headers.delete(DISPATCH_HEADER);
+				event.request.headers.delete(DISPATCH_KIND_HEADER);
+				if (
+					!side &&
+					kind === PRIMARY_KIND &&
+					sessionTokens(db, event.sessionID) === undefined
+				) {
+					const prompt = await promptTokensFrom(event.request);
+					if (prompt !== undefined) {
+						noteSessionTokens(db, event.sessionID, prompt);
+					}
+				}
+				if (!side) {
+					track(event.sessionID, dispatch, family.key, {
+						pin: !dispatch.deferred,
+					});
+				}
+				const route = routeForDispatch({
+					db,
+					family,
+					kind,
+					request: event.request,
+					sessionID: event.sessionID,
+					tracked: dispatch,
+				});
+				if (route) {
+					const trim = wireTrimFor({
+						db,
+						familyKey: family.key,
+						kind,
+						route,
+						sessionID: event.sessionID,
+					});
+					if (trim) {
+						event.request = await trimWireRequest({
+							family,
+							request: event.request,
+							route,
+							trim,
+						});
+					}
+				}
+				byRequest.set(event.request, dispatch);
+				return;
+			}
 			// The prompt on the wire is the one figure routing cannot infer from
 			// the host: every balancer row is declared at 1M, so nothing else stops
 			// a conversation that has outgrown a target from being sent to it. It is
@@ -1789,6 +2090,11 @@ export async function registerHooks({
 			// retries the request itself, and choosing a new credential for each
 			// retry is what mixed two providers' errors into one attempt.
 			let route = boundRoute(event.sessionID, family.key, kind);
+			let deferred = Boolean(
+				route &&
+					(boundRouteDeferred(event.sessionID, family.key, kind) ||
+						isParked(db, route.providerID, route.account.alias)),
+			);
 			const minContext = routeMinContext(db, event.sessionID);
 			if (
 				route &&
@@ -1804,6 +2110,7 @@ export async function registerHooks({
 				// is kept; only compact mode needs this second size check.
 				clearBoundRoutes(event.sessionID, family.key);
 				route = undefined;
+				deferred = false;
 			}
 			let parkedFallback = false;
 			if (!route) {
@@ -1822,8 +2129,10 @@ export async function registerHooks({
 				}
 				route = chosen.route;
 				parkedFallback = chosen.parkedFallback;
+				deferred =
+					parkedFallback || isParked(db, route.providerID, route.account.alias);
 			}
-			bindRoute(event.sessionID, family.key, kind, route);
+			bindRoute(event.sessionID, family.key, kind, route, deferred);
 
 			// What the host actually wrote, before this plugin touched it. A retry
 			// to another target has to start from here: the routed request below
@@ -1867,25 +2176,29 @@ export async function registerHooks({
 						? "nothing healthy could answer; trying it anyway"
 						: undefined,
 				});
-				noteServed(db, family.key, {
-					agent: String(event.agent),
-					alias: route.account.alias,
-					applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
-					modelID: route.modelID,
-					providerID: route.providerID,
-					variant: event.model.variant,
-					working: true,
-				});
-				markAccountUsed(db, route.providerID, route.account.alias);
+				if (!deferred) {
+					noteServed(db, family.key, {
+						agent: String(event.agent),
+						alias: route.account.alias,
+						applied: mapVariant(event.model.variant, route.variants ?? [])?.id,
+						modelID: route.modelID,
+						providerID: route.providerID,
+						sessionID: event.sessionID,
+						variant: event.model.variant,
+						working: true,
+					});
+					markAccountUsed(db, route.providerID, route.account.alias);
+				}
 			}
-			const tracked = {
+			const tracked: Tracked = {
 				alias: route.account.alias,
 				at: now(),
 				context: route.context,
 				contextSource: route.contextSource,
-				familyKey: family.key,
+				...(deferred ? { deferred: true } : {}),
 				modelID: route.modelID,
 				providerID: route.providerID,
+				...(side ? { side: true } : { familyKey: family.key }),
 			};
 			byRequest.set(request, tracked);
 			// The attempt this call may have to repeat. Only a routed call can be
@@ -1905,7 +2218,7 @@ export async function registerHooks({
 			// hook charges the right credential, but never rewrites the
 			// conversation's remembered target.
 			if (!side) {
-				track(event.sessionID, tracked, family.key);
+				track(event.sessionID, tracked, family.key, { pin: !deferred });
 				// Where the conversation is running, for the compaction watcher. An
 				// auxiliary call — a title, a summary, a one-off generation — is the
 				// host doing housekeeping in the same session, and its model must not
@@ -1962,29 +2275,52 @@ export async function registerHooks({
 		// treats an unrecognised failure as retryable, so an answer must be
 		// excluded before it is asked about.
 		const failed = event.response.status >= 400;
+		const side = tracked.side === true || SIDE_KINDS.has(String(event.kind));
 		if (!failed || !isRetryableFailure({ status: event.response.status })) {
 			// An answer ends the failover trail for this row: the client stays on
 			// this target and a later failure may try the others again.
-			if (tracked.familyKey) {
+			if (tracked.familyKey && !side) {
 				trailsByRow.delete(tracked.familyKey);
+				// A deferred (parked/last-chance) attempt becomes the row's answer
+				// only now: the credential is marked used and its park cleared on a
+				// real successful response, never at request bind time.
+				if (tracked.deferred && !tracked.dispatch && !failed) {
+					noteServed(db, tracked.familyKey, {
+						agent: event.agent === undefined ? undefined : String(event.agent),
+						alias: tracked.alias,
+						modelID: tracked.modelID ?? tracked.familyKey,
+						providerID: tracked.providerID,
+						sessionID: event.sessionID,
+						variant: (event.model as { variant?: string }).variant,
+						working: false,
+					});
+					markAccountUsed(db, tracked.providerID, tracked.alias);
+				}
 				// The clock the panel shows is "when this row last answered", so an
 				// answer is what stamps it. A slow model used to leave the panel
 				// saying "3m ago" for the whole three minutes it was generating.
-				noteAnswered(db, tracked.familyKey);
+				// A dispatch row's answer is its clean stream exit in `served`.
+				if (!tracked.dispatch) {
+					noteAnswered(db, tracked.familyKey, now(), event.sessionID);
+				}
 			}
 			return;
 		}
 		// A refusal is not an answer: nothing is working on this row any more, and
 		// the clock must not move as if something had answered.
-		if (tracked.familyKey) noteIdle(db, tracked.familyKey);
+		if (tracked.familyKey && !side) {
+			noteIdle(db, tracked.familyKey, now(), event.sessionID);
+		}
 		const reported = `HTTP ${event.response.status}${
 			event.response.statusText ? ` ${event.response.statusText}` : ""
 		}`;
 
 		// A call that is not one of this balancer's rows — a provider used
 		// directly — cannot be retried here: there is no row to choose from, so
-		// the park is the whole of this hook's work.
-		if (!tracked.familyKey) {
+		// the park is the whole of this hook's work. An auxiliary title/generate
+		// call is similarly charged to its own credential without touching the
+		// conversation's trails or serving note.
+		if (!tracked.familyKey || side) {
 			markRateLimited(
 				db,
 				tracked.providerID,
@@ -2008,6 +2344,18 @@ export async function registerHooks({
 			retryAfterMs(event.response),
 			reported,
 		);
+
+		// A routed call is retried by the dispatcher, which can re-encode the next
+		// target for that target's own protocol. A replacement response written
+		// here would be shaped for the failed target's protocol and handed to the
+		// session as if it were an answer.
+		if (tracked.dispatch) {
+			recordLog(
+				"failover",
+				`${tracked.providerID}/${tracked.alias} answered ${reported}; parked`,
+			);
+			return;
+		}
 
 		// The last moment at which the failure can be kept out of the session.
 		// Everything the host could do with it — classify it, record it, ask the
@@ -2050,16 +2398,16 @@ export async function registerHooks({
 						// The answer is the event the panel's clock is about, and it
 						// came from the target that answered rather than the one that
 						// was asked first.
-						noteAnswered(db, tracked.familyKey);
+						noteAnswered(db, tracked.familyKey, now(), event.sessionID);
 						return;
 					}
 					// Every target refused in words another would repeat. That is
 					// the conversation's problem and the session must see it, but
 					// nothing is still working on this row.
-					noteIdle(db, tracked.familyKey);
+					noteIdle(db, tracked.familyKey, now(), event.sessionID);
 					return;
 				}
-				noteIdle(db, tracked.familyKey);
+				noteIdle(db, tracked.familyKey, now(), event.sessionID);
 			}
 		}
 

@@ -49,8 +49,11 @@ the chains and the credential order.
 
 ## Non-goals
 
-- Translating between wire formats. A target must share the row's package; the plugin rewrites
-  URL, credential and body `model`, and cannot reshape a request for another API.
+- Encoding a target request in the plugin. Each target's own provider package builds its body and
+  stream; the plugin only chooses the target and forwards the host's identity (the dispatch
+  provider is documented below).
+- Routing to a package the plugin tree cannot import. The 2.7.0 host loader is internal to
+  `ModelResolver`, so host-only packages/versions fail closed (Q7) rather than being guessed.
 - Automatic substitution outside the row's own exposed base/version/variant sibling pool; nothing
   pairs unrelated model lines.
 - Per-account targets. A target names a provider; account selection stays as it is today.
@@ -64,12 +67,43 @@ the chains and the credential order.
 - The matcher inventing a link between two models with different names.
 - A stale target breaking the whole row instead of being skipped and marked.
 
+
+## Dispatch provider
+
+Every Balancer virtual model declares `package: file://.../server/dispatch-provider.ts`. The 2.7.0
+host loads that package and calls `model(familyKey, settings)`, which returns a local 2.7.0-shaped
+language model (`kind:"language"`, `api.baseURL`, `api.protocol.body/stream`, `api.transport.prepare/
+execute`, `api.endpoint/auth/defaults/with/compact`). The route is a proxy:
+
+- `model.request` chooses the target with the existing sticky/pick/free-only/priority logic and adds
+  `x-balancer-dispatch: <token>` plus `x-balancer-kind`; it does not move `baseURL` or sign the
+  virtual request.
+- `api.protocol.body.from` resolves the token, builds the target request, strips the dispatch/kind
+  and stale virtual auth headers, and calls the **target package's** 2.2.5 `body.from`.
+- `api.transport.prepare` maps the host's `{middleware, webSocket}` to the target's
+  `prepareTransport(body, request, {http: middleware, webSocket})`, so target `http.request` /
+  `http.response` hooks still measure, trim, park, and record failures.
+- `api.transport.execute` calls the target's `streamPrepared` with the host runtime and forwards its
+  `LLMEvent`s through an identity stream object (`{event, initial, step, terminal}`). Before the
+  first content event it parks the failed target and asks the registry for the next route, rebuilding
+  the next target's body/prepared with the stored middleware. After content, the failure is surfaced
+  to the host's retry hook instead of pretending a retry is transparent.
+- `served` updates route memory/answered state; `failed` parks the account. `http.response` for a
+  dispatch row only parks/notes and never synthesizes a source-protocol replacement.
+
+`model_chain_targets.package` (schema v3) stores the package each stored target is encoded with;
+rows written before v3 fall back to `model_chains.package`. The v3 migration marks pre-existing keys
+that ended in an old wire suffix (`legacy_key`), and only those keys are folded onto the canonical
+row key. A package the plugin tree cannot import throws `UnsupportedTargetPackage`; it is never
+replaced by a provider/package table.
+
 ## Current state
 
 - `core/models.ts` — `normalizeModel` collapses case, separators, provider prefixes, `:free`;
   `modelFamily` additionally strips a trailing build tag (`-1017`, `-20251001`).
 - `server/connectors.ts` — groups connector models by exposed-name containment (nearest exposed
-  ancestor; version and variant tokens) **and** wire family, declares one virtual model per group,
+  ancestor; version and variant tokens) only; the package is per route, declares one virtual model
+  per group with the local dispatch `file://` package,
   selects one closest candidate group per provider for an automatic row, and orders routes with
   `sortRoutes` by provider priority first, then `candidateClass` within the same provider (closest
   candidate first), then provider id as the fallback; each row's exact group routes stay separate
@@ -160,7 +194,7 @@ sibling on the same credential while a free-only credential skips it.
 
 ### Storage
 
-New table, additive migration:
+Schema version 3 is an additive migration:
 
 ```sql
 CREATE TABLE model_chains (
@@ -168,6 +202,7 @@ CREATE TABLE model_chains (
   label       TEXT NOT NULL,
   package     TEXT NOT NULL,
   updated_at  INTEGER NOT NULL,
+  legacy_key  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (family_key)
 );
 
@@ -177,25 +212,41 @@ CREATE TABLE model_chain_targets (
   provider_id TEXT NOT NULL,
   model_id    TEXT NOT NULL,
   base_url    TEXT NOT NULL,
+  package     TEXT,
   PRIMARY KEY (family_key, provider_id, model_id)
 );
 ```
 
 Schema version 2 recreates `model_chain_targets` with that primary key, preserving existing rows
 and positions (malformed legacy rows are skipped rather than aborting the migration), and records
-version 2 alongside version 1 so a second migrate is a no-op. `base_url` is stored per target
-because a target may no longer exist in any catalog family, and routing must not depend on a live
-lookup. A chain may hold a repeated provider when the models differ; an exact duplicate target in
-one chain is refused with a clear message (`addTarget`, `saveChain`, and the database primary key
-as last resort), while the same `(provider, model)` may appear in different chains. Retry
-exclusion is target-keyed, so the same credential can try the provider's next model.
+version 2 alongside version 1 so a second migrate is a no-op. Schema version 3 adds per-target
+`package` and the `model_chains.legacy_key` marker. Existing `model_chain_targets` rows are
+recreated with a nullable `package` backfilled from their row's `package`; new writes persist the
+target's own package so a chain can mix protocols. `base_url` is stored per target because a
+target may no longer exist in any catalog family, and routing must not depend on a live lookup.
+`ensureLegacyKeyColumn` adds `legacy_key` with a guarded `ALTER TABLE` for existing v2 databases
+and marks only rows present at migration whose key ends in a retired wire suffix (or
+`-package-*`); only marked rows can be folded onto their canonical key, deterministically
+unioned with the canonical row (canonical exact key first, then lexicographic, canonical
+label/package preserved, targets deduped base-first). A key created after v3 keeps its suffix
+and is never folded.
+
+A chain may hold a repeated provider when the models differ; an exact duplicate target in one
+chain is refused with a clear message (`addTarget`, `saveChain`, and the database primary key as
+last resort), while the same `(provider, model)` may appear in different chains. Retry exclusion
+is target-keyed, so the same credential can try the provider's next model.
 
 Presence of a `model_chains` row makes the chain stored. `reset` deletes both rows.
 
-Targets are validated on write: provider must have a saved account, the model must be in that
-provider's routable set, and package must equal the row's package. A stored target whose provider
+Targets are validated on write: the provider must have a saved account and the model must be in
+that provider's routable set; any package is accepted and persisted per target (no package
+equality with the row's package is required). Routing requires a target package resolvable from
+the plugin tree, per the Q7 limit above — host-only packages fail closed with
+`UnsupportedTargetPackage`, never a provider/package table. A stored target whose provider
 account, model, or enabled flag later disappears is retained, skipped at routing time, and shown
-as `unavailable`; deleting it is the user's call.
+as `unavailable`; deleting it is the user's call. `model_chains.package` remains the row's label
+metadata and the fallback for pre-v3 targets that carry no package; each target's own package is
+what encodes and routes it.
 
 ### Registration
 
@@ -262,8 +313,10 @@ for account in credential priority order:
 - `modelStillListed` checks the provider's current routable set; a withdrawn model is skipped
   without dropping the target.
 
-The virtual model's package is the row's package, and every target shares it, so the request
-shape stays valid for every hop.
+Every virtual model is declared with the local `file://` dispatch provider package, and each
+target persists its own package (`model_chain_targets.package`, schema v3). Routing encodes each
+hop with that target's package, so a chain may mix chat, Anthropic, Responses, Google and Vercel
+models; plugin-resolvable packages only (Q7), host-only packages fail closed.
 
 ### Context windows and compaction
 
@@ -320,10 +373,11 @@ The `%` field on a target is that model's own share of its real window; empty fo
 share set at the top of the panel.
 
 - `+ add target` reveals two selects: provider (any provider with accounts, including one already
-  in the chain) and model (that provider's routable models in the row's package). Adding appends;
-  an exact duplicate target is refused and the refusal is visible (Desktop keeps the inline form
-  open and shows a message banner; the TUI shows its rendered message banner and keeps the chain
-  state). Targets are keyed by provider and model, so repeated-provider targets stay distinct.
+  in the chain) and model (that provider's routable models, whatever their package). Adding
+  appends the target with the model's own package; an exact duplicate target is refused and the
+  refusal is visible (Desktop keeps the inline form open and shows a message banner; the TUI shows
+  its rendered message banner and keeps the chain state). Targets are keyed by provider and model,
+  so repeated-provider targets stay distinct.
 - `↑`/`↓` move a target; the first move snapshots the automatic chain, and move/remove payloads
   name both provider and model.
 - `×` removes a target; removing the last is refused with a message.
@@ -392,7 +446,7 @@ hand; nothing pairs unrelated models automatically.
 | All targets unavailable | row is unusable; picker keeps it, routing returns none, retry does not loop |
 | Family disappears, chain stored | row survives on its stored label and targets |
 | Chain edited mid-stream | next request uses the new chain |
-| Package mismatch on add | refused with the two package names |
+| Different package on add | allowed; the target stores its own package |
 | Second target from one provider, different model | allowed, ordered by position |
 | Exact duplicate `(provider, model)` in one chain | refused with `already in this chain`; database PK rejects direct insert |
 | Same `(provider, model)` in two different chains | allowed; each chain owns its order |
@@ -405,7 +459,7 @@ hand; nothing pairs unrelated models automatically.
 | Free/paid tiers of one candidate group | one provider entry; paid credentials try the group's free spelling before its paid route; free-only stays hard-gated |
 | Free-only credential whose provider has no free route/sibling | provider skipped with no paid fallback; unknown `free` counts as not free |
 | Provider holds only a versionless non-base variant (`Fast`) | it stays its own row and appears once as the closest stand-in where eligible |
-| Deep Infra's chat package | joins the chat row through wire-family grouping; no `-deepinfra` row |
+| Same exposed model on different packages (chat, Anthropic, Responses, Google, Vercel, Deep Infra) | one family with per-target packages; no wire-suffixed row |
 | Unavailable stored target in catalog refresh | skipped; recorded window kept (not zeroed) |
 | Chain mixes 200k and 1M targets | every row declares 1M; the balancer compacts itself, clamped by whichever target is serving |
 | Global share past a target's window | the share is clamped to that model's real window |
@@ -433,8 +487,9 @@ hand; nothing pairs unrelated models automatically.
 - Automatic rows walk provider/credential priority with each provider's closest candidate; a `use`
   pin starts at the pinned provider (including across candidate classes), with no same-provider
   stand-in after its exact candidate; stored chain pins rotate stored targets.
-- Remote overlay updates a declared route in place by provider+model+wire identity and a remote
-  free entry attaches as a free sibling rather than replacing the paid route.
+- Remote overlay updates a declared route in place by provider+model (the provider's own entry is
+  the newest evidence about that id, including its package) and a remote free entry attaches as a
+  free sibling rather than replacing the paid route.
 - Stored chain order is authoritative and unchanged; `reset` restores automatic provider-priority order.
 - In-use chain target rows show the full resolved model ID through the shared `targetRowLabel`
   helper in GUI and TUI; expanded rows show the resolved ID and non-in-use rows stay compact.

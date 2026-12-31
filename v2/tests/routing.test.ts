@@ -704,6 +704,32 @@ const D1214 = "deepseek-v4.1-flash-1214";
 const D1214_FREE = "deepseek-v4.1-flash-1214-free";
 const D_BASE = "deepseek-v4.1-flash";
 
+describe("free sibling packages", () => {
+	test("free-only route carries the free sibling package", () => {
+		const db = freshDb();
+		setAccountFreeOnly(db, "p1", "a", true);
+		const paidPackage = "@opencode/ai/providers/openai-compatible";
+		const freePackage = "@opencode/ai/providers/anthropic-compatible";
+		const family = manualFamily([
+			manualRoute("p1", "alpha-1", {
+				freeVariant: {
+					baseURL: "https://p1.invalid/v1",
+					context: 180_000,
+					modelID: "alpha-1-free",
+					package: freePackage,
+				},
+				package: paidPackage,
+			}),
+		]);
+
+		const chosen = chooseRoute(db, family);
+		expect(chosen?.modelID).toBe("alpha-1-free");
+		expect(chosen?.free).toBe(true);
+		expect(chosen?.package).toBe(freePackage);
+		expect(chosen?.package).not.toBe(paidPackage);
+	});
+});
+
 describe("automatic variant routing", () => {
 	test("provider priority is authoritative over candidate class and ties use provider order", async () => {
 		const db = freshDb();
@@ -1151,6 +1177,7 @@ describe("automatic variant routing", () => {
 				baseURL: "https://p1.invalid/v1",
 				context: 180_000,
 				modelID: "mystery-free",
+				package: "@opencode/ai/providers/anthropic-compatible",
 			},
 		});
 		for (const familyMode of [
